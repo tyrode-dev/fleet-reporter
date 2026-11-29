@@ -2,7 +2,7 @@
 
 A small program that runs on one machine of a fleet and reports the fleet's state (devices, tunnels, Tern hosts and sessions, services) to an administration site, as a signed snapshot sent at a fixed interval. It is published as a NixOS module.
 
-**Status:** the snapshot format and its test data are published (tag `format-v1-rev3`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The machine test (a NixOS VM test) is a later work item.
+**Status:** the snapshot format and its test data are published (tag `format-v1-rev3`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The owner's procedure has a NixOS virtual-machine test (`nix build .#owner-procedure-vm-test`; it needs hardware virtualisation).
 
 ## What lives here, and what does not
 
@@ -193,44 +193,58 @@ Two acceptance lines of the work item need the real machine and the real Tern bi
 1. `MemoryDenyWriteExecute` and `SystemCallFilter` confirmed against the real Tern binary, or dropped from the Tern collectors with the reason recorded below.
 2. The snapshot of the real machine matches the schema and its leak check is clean, from a complete collection.
 
-One command runs both, and the settings marked `[owner]` in `nix/module.nix`, before anything is activated. It uses a local stub receiver and a throwaway key: the real signing key is never loaded and the real instance is never contacted. Nothing in it is specific to a machine: every name it needs is an argument or is read from the system when it runs.
+One command runs both, and the settings marked `[owner]` in `nix/module.nix`, before anything is activated. It uses a local stub receiver and a throwaway key: the real signing key is never loaded and the real instance is never contacted. Nothing in it is specific to a machine: every name it needs is read from the units, from the system, or typed by you, and none is stored in the repository.
+
+The procedure has been run in a virtual machine against a real service manager: `nix build .#owner-procedure-vm-test` runs the whole procedure as root on a pseudo-terminal in a NixOS guest (synthetic tunnel with documentation addresses, a stub Tern program, a user manager) to its passing verdict, then a terminated run and a killed run followed by `--recover`. It needs a machine with hardware virtualisation to finish in reasonable time, so `nix flake check` only evaluates it.
+
+### Prerequisites
+
+- A system built from the machine's configuration **with the module enabled and not activated**, whose units are the ones that will run:
+  `TOP=$(nix build --no-link --print-out-paths .#nixosConfigurations.<machine>.config.system.build.toplevel)`; keep that shell. The units must be links into the Nix store, and the module must not be active on the machine (its fragment directory must not exist).
+- You, as root, at a terminal on the machine (a pseudo-terminal over SSH counts), with the machine's WireGuard interfaces up, so that `wg show all` lists its peers.
+- These programs, found in `/run/current-system/sw/bin`, `/run/wrappers/bin`, `/usr/bin` or `/bin` (never through `PATH`): `wg`, `getent`, `groupadd`, `groupdel`, `openssl`, `systemd-run`, `systemctl`; and `python3`.
+- The directory that holds the module's signing key must exist (the procedure probes that the sender cannot see it).
 
 ### What to run, step by step
 
-1. **Build the units without activating anything.** In a checkout of the machine's configuration that declares the module:
+1. **Start it**, from a checkout of this repository:
 
    ```sh
-   TOP=$(nix build --no-link --print-out-paths .#nixosConfigurations.<machine>.config.system.build.toplevel)
+   sudo python3 -B tools/owner_run.py --units-dir "$TOP/etc/systemd/system"
    ```
 
-2. **Open a terminal on the machine and start the run** from a checkout of this repository, as root, with the units and the host of the real endpoint (it is only resolved, never contacted):
-
-   ```sh
-   sudo python3 tools/owner_run.py --units-dir "$TOP/etc/systemd/system" --endpoint-host <host of the real endpoint>
-   ```
-
-   Optional: `--key-id <id>` (default `owner-run`; it only names the throwaway key to the stub).
-3. **Type the machine's host name when asked.** The run refuses to start (printing `refused: <reason>` and creating nothing) unless: it runs as root; standard input and output are terminals; no automation marker (`CI`, `GITHUB_ACTIONS`, `NONINTERACTIVE`, `TERM=dumb`) is set; and what you type equals the host name the system reports. That stops an unattended or scripted run from starting by accident; it is not authentication. It never asks for, reads out or prints a secret.
-4. **Wait.** It does the following, in this order, and stops at the first part it cannot do:
-   - refuses (`refused: fragment-directory-exists`) when the directory the units write their fragments to already exists, so a running reporter's fragments can never be truncated;
-   - creates the group `fleet-status` if it is missing, and that directory, exclusively, and records that it did so before any interrupt can be delivered;
-   - collects an inventory of what must never appear in a snapshot (the machine's peer keys, endpoints, allowed addresses, account name and home path) and stops with `inventory: FAILED <wg-peers|wg-endpoints|wg-allowed-ips|inventory-empty|account-name|home-path>` if any part is missing;
-   - runs each Tern collector four times (all settings, without `MemoryDenyWriteExecute`, without `SystemCallFilter`, without both) and each collector once more, judging every run by the fragment it wrote, not by its exit status;
-   - runs the sender against the stub with the throwaway key;
-   - runs the sender, still with a throwaway key, with a missing key (it must report exactly one `sign/key-missing` event and exit non-zero), checks the masked paths against the expected set and that they are unreadable inside the sender's sandbox (with a control directory that shows masking works at all), and resolves the real endpoint host inside the sandbox;
-   - removes what it created, whatever happened: known files one by one, then `rmdir` (never a recursive removal), the group only if it created it. A directory that still holds a file the run did not create, or a group that cannot be removed, fails the run.
-5. **Read the result.** It prints one line per step, ending with `PASSED` or `FAILED: <n> step(s)`; the exit status is 0 only for `PASSED`. A line is a fixed step name, the dropped setting (`(nothing)` for none) and `ok` or `FAILED exit=<n> <code>`. The codes are fixed: `fragment-error-marker`, `fragment-empty`, `fragment-not-json`, `no-fragment`, `fragment-schema:<rule code>`, `user-units-unread`, `user-units-missing`, `probe-control-unreadable`, `masked-path-readable`, `mask-set-differs`, `key-directory-absent`, `mask-mechanism-ineffective`, `left-behind:<what>`. Counts are numbers (`inventory: ok (<n> literals)`, `schema=<n> leaks=<n> errors=<n> userUnitsUnread=<n>`). **Nothing a collector wrote, no key, no address and no path of the machine is printed.**
+   Optional: `--key-id <id>` (default `owner-run`; it only names the throwaway key to the stub). The endpoint host is read from the sender's configuration; it is only resolved, never contacted.
+2. **Read the summary it prints** of what will run: the absolute path of each program, resolved once from the trusted locations.
+3. **Type the machine's host name when asked.** It refuses unless it runs as root, standard input and output are terminals, no automation marker (`CI`, `GITHUB_ACTIONS`, `NONINTERACTIVE`, `TERM=dumb`) is set, and what you type equals the host name the system reports. That stops an unattended or scripted run from starting by accident; it is not authentication. It never asks for, reads out or prints a secret.
+4. **Wait.** It refuses before it creates anything (see below) and then, in this order:
+   - creates its state directory `/run/fleet-status-owner-run` (exclusively: two runs cannot overlap) with a private record of everything it creates, each with an identity, written before an interrupt can be delivered;
+   - creates the group `fleet-status` if it is missing, and the module's fragment directory;
+   - collects an inventory of what must never appear in a snapshot (peer keys, endpoints, allowed addresses, the invoking account and its home) and stops if any part cannot be read;
+   - starts the stub, with a readiness deadline;
+   - runs each Tern collector four times (all settings, without `MemoryDenyWriteExecute`, without `SystemCallFilter`, without both; skipped if the machine has no Tern host) and each collector once more, judging every run by the fragment it wrote, not by its exit status;
+   - runs the sender against the stub with the throwaway key: the stub answers 204 only for a complete snapshot that is valid, leak-free, for the configured host, and whose user units were really read;
+   - still with a throwaway key: a missing key must give exactly one `sign/key-missing` event and a non-zero exit; the sender's masked paths must be exactly the expected ones and unreadable (reading and searching tested separately), with a control directory that shows masking works at all; the endpoint host must resolve inside the sandbox;
+   - removes what it created, known files one by one then `rmdir` (never a recursive removal), the group only if it made it, and the state directory last.
+5. **Read the result.** One line per step with a fixed status code and numbers, and always, last, `RESULT: <how it ended>` and `LEFT BEHIND: none` or fixed codes. Nothing a collector wrote, no key, no address and no path of the machine is printed. A passing run ends `RESULT: PASSED` / `LEFT BEHIND: none` with exit status 0, after `ok` on every `hardening matrix`, `collector`, `sender`, `stub verdict`, `control` and `inventory` line.
 6. **Record the matrix** in the table below from the `hardening matrix` lines. A setting under which a Tern collector fails while it succeeds without it is dropped from that collector in `nix/module.nix` with the reason written here; a setting that passes is confirmed.
 
-A passing run looks like this (abbreviated): `inventory: ok (<n> literals)`; every `hardening matrix: <unit>` line `ok` for the four variants of every Tern unit; every `collector:` line `ok`; `sender: post to the stub ok`; `stub verdict: complete, schema-valid, no leaks ok`; `sender: a missing key is reported once as key-missing ok`; `sender: the masked paths are the expected set ok`; `sender: the key's directory exists to be probed ok`; the mask probe and both controls `ok`; `sender: the endpoint host resolves under the filter ok`; and `PASSED`.
+### When it does not pass
 
-A collection counts as complete only when the stub answers 204 for a snapshot with no entry in `errors`, no leak, and user units that were really read: a Tern host declared to read user units whose rows are all `unknown` (the collector's fallback when the user manager does not answer) fails the run.
+| What you see | Exit | What it means | What to do |
+|---|---|---|---|
+| `refused: <reason>` then `RESULT: REFUSED`, `LEFT BEHIND: none` | 2 | A condition failed before anything was created: `not-root`, `not-a-terminal`, `automation-environment`, `confirmation-mismatch`, `tool-missing:<name>`, an unusable unit set (`unexpected-unit-set`, `missing-unit`, `not-in-store`, `directive:<name>`, `fragment-destination`, `credential-directive`, `exec-start-...`), `fragment-directory-exists`, `state-exists`, `invoking-account-unknown`, `endpoint-host-missing`. | Fix the named cause and start again. For `state-exists` run `--recover` (below) after checking that no other run is active. |
+| A step line `FAILED exit=<n> <code>` and `RESULT: FAILED`, `LEFT BEHIND: none` | 1 | The acceptance failed, and everything the run created was removed. Codes: `fragment-error-marker`, `fragment-empty`, `no-fragment`, `fragment-not-json`, `fragment-schema:<rule>`, `user-units-unread`, `user-units-missing`, `timeout`, `mask-set-differs`, `key-directory-absent`, `probe-control-unreadable`, `masked-path-readable`, `mask-mechanism-ineffective`, `stub-not-ready`, `inventory: FAILED <wg-peers|wg-endpoints|wg-allowed-ips|inventory-empty|account-name|home-path>`. | Fix the cause (a collector whose daemon did not answer, a missing mask, a tunnel that is down) and start again. |
+| `RESULT: FAILED (cleanup incomplete)` and `LEFT BEHIND: <codes>` | 3 | The acceptance may have passed, but something could not be removed, so the run is **not** a pass. Codes: `left-behind:fragment-directory` (a file the run did not create is in it: it is preserved), `left-behind:group`, `left-behind:stub-process`, `left-behind:transient-unit`, `left-behind:control-directory`, `left-behind:handoff-directory`, `left-behind:state-directory`. | Run `sudo python3 -B tools/owner_run.py --recover`; if a code remains, look at what the code names. Never remove a directory recursively and never delete the group by name without checking that it is the one the record names. |
+| `RESULT: INTERRUPTED` | 130 | A catchable signal (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) ended the run; it unwound and cleaned up (the `LEFT BEHIND` line says whether that was complete). | If something is left, `--recover`. |
+| No result lines at all (the terminal closed, `SIGKILL`, a power cut) | - | The run could not clean up. `/run/fleet-status-owner-run` holds its private record. | `sudo python3 -B tools/owner_run.py --recover`. |
+
+`--recover` (as root, at a terminal, with the same confirmation) reads the record and removes exactly what that run created: a directory only if it is the one recorded (device and inode), the group only if it is the recorded one, the stub only if its process is the recorded one (start time, not just its number), the recorded transient units, then the state directory. A creation that was started but not confirmed in the record (the process died in between) is not removed: it is reported as `left-behind:<class>` for you to check by hand. It refuses while the recorded run is still active.
 
 | Unit | All settings | Without MDWE | Without syscall filter | Without both |
 |---|---|---|---|---|
 | `fleet-status-tern-<id>` for each Tern host | not run | not run | not run | not run |
 
-The pieces are also usable alone: `tools/hand_run.py` (one unit, `--matrix`, `--exec`; it refuses to run a unit that has a credential unless given a throwaway key with `--signing-key`) and `tools/stub_receiver.py` (the stub; `--allow-partial` accepts a partial snapshot; its output directory must not exist and is created private).
+The pieces are also usable alone: `tools/hand_run.py` (validates and pins the unit set, translates only an allow-list of directives, runs one unit; it refuses a unit that has a credential unless given a throwaway key) and `tools/stub_receiver.py` (the stub; its output directory must not exist and is created private).
 
 ## Maintaining
 

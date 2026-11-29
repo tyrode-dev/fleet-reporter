@@ -257,6 +257,61 @@ class Configuration(unittest.TestCase):
         self.assertEqual(exec_config("fleet-status-tern-host-a")["userUnits"], [])
 
 
+class GeneratedUnits(unittest.TestCase):
+    """The owner's procedure reads the unit texts the module really generates (evaluated here, not hand-written)."""
+
+    # The assignments the service manager accepts for a transient unit (a strict fake of its property parser): an
+    # unknown name is refused, which is what happened to the activation metadata the units carry.
+    MANAGER_PROPERTIES = frozenset(
+        {"Type", "NoNewPrivileges", "ProtectSystem", "ProtectHome", "PrivateTmp", "ProtectKernelTunables",
+         "ProtectControlGroups", "RestrictSUIDSGID", "RestrictNamespaces", "LockPersonality", "MemoryDenyWriteExecute",
+         "SystemCallFilter", "TimeoutStartSec", "CapabilityBoundingSet", "AmbientCapabilities", "DynamicUser", "User",
+         "SupplementaryGroups", "IPAddressDeny", "RestrictAddressFamilies", "LimitFSIZE", "StandardOutput",
+         "InaccessiblePaths", "Environment", "LoadCredential", "SetCredential", "Description", "After", "Wants"}
+    )  # fmt: skip
+
+    def tools(self):
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+        import hand_run
+
+        return hand_run
+
+    def test_the_generated_units_carry_activation_metadata_the_manager_would_refuse(self):
+        for name, unit in UNITS.items():
+            self.assertIn("X-RestartIfChanged=false", unit["text"], name)
+            naive = [
+                line.split("=", 1)[0] for line in unit["text"].splitlines() if "=" in line and not line.startswith("[")
+            ]
+            self.assertTrue(set(naive) - self.MANAGER_PROPERTIES - {"ExecStart"}, name)  # a naive copy would be refused
+
+    def test_every_generated_unit_translates_into_properties_the_strict_manager_accepts(self):
+        hand_run = self.tools()
+        for name, unit in UNITS.items():
+            with self.subTest(name):
+                props, words = hand_run.parse_unit(unit["text"])
+                argv = hand_run.command("systemd-run", name, props, words)
+                sent = [argv[i + 1].split("=", 1)[0] for i, a in enumerate(argv) if a == "-p"]
+                self.assertEqual(sorted(set(sent) - self.MANAGER_PROPERTIES), [])
+                self.assertFalse(any(p.startswith("X-") for p in sent))
+                self.assertIn("MemoryDenyWriteExecute", sent)
+                self.assertEqual(words[1:4], ["-B", "-s", "-E"])
+                self.assertEqual(
+                    hand_run.ROLES.get(words[5], "collect-tern"), "collect-tern" if words[5] == "collect-tern" else name
+                )
+
+    def test_the_sender_unit_keeps_its_credential_directives_and_masks(self):
+        hand_run = self.tools()
+        props, _ = hand_run.parse_unit(UNITS["fleet-status-send"]["text"])
+        keys = [k for k, _ in props]
+        self.assertEqual([k for k in keys if "Credential" in k], ["LoadCredential", "SetCredential"])
+        self.assertEqual([v for k, v in props if k == "InaccessiblePaths"], REPORT["masks"]["placeholder"])
+        for name in ("fleet-status-wireguard", "fleet-status-tern-host-a", "fleet-status-tern-host-b"):
+            collector_props, _ = hand_run.parse_unit(UNITS[name]["text"])
+            self.assertFalse(any("Credential" in k for k, _ in collector_props), name)
+
+
 class Footprint(unittest.TestCase):
     def test_enabling_adds_units_a_group_and_a_tmpfiles_rule_and_nothing_else(self):
         d = REPORT["diffEnabled"]

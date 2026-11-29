@@ -141,3 +141,15 @@ in
     nixfmt --check $(find . -name '*.nix')
   '';
 }
+
+# The virtual-machine test of the owner's procedure is not built here (it needs hardware virtualisation); this
+# only evaluates it, so an error in it is found by `nix flake check` on every machine.
+//
+  pkgs.lib.optionalAttrs (self.packages.${pkgs.stdenv.hostPlatform.system} ? owner-procedure-vm-test)
+    {
+      vm-test-evaluates = pkgs.runCommand "fleet-reporter-check-vm-test-evaluates" {
+        drv =
+          builtins.unsafeDiscardStringContext
+            self.packages.${pkgs.stdenv.hostPlatform.system}.owner-procedure-vm-test.drvPath;
+      } "echo \"$drv\" > $out";
+    }
