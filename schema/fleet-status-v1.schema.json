@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "socle.fleet-status/v1",
+  "title": "socle.fleet-status/v1",
+  "description": "One snapshot of one reporting host. Unknown keys are rejected at every level. This file expresses the structure; the consistency rules (a section in error carries no data and has exactly one entry in errors, a failed Tern host is not listed, the closed stage and reason lists beyond the pairing below, unique ids, a calendar-valid collectedAt, a body of at most 65536 bytes, no duplicate object keys) are in the reference validator `src/fleet_reporter/format.py` and in the fixtures under fixtures/v1/. A receiver implements both.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "host", "collectedAt", "wireguard", "services", "tern", "errors"],
+  "properties": {
+    "schema": { "const": "socle.fleet-status/v1" },
+    "host": { "$ref": "#/$defs/id" },
+    "collectedAt": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "wireguard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "interfaces"],
+      "properties": {
+        "status": { "$ref": "#/$defs/status" },
+        "interfaces": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "peers"],
+            "properties": {
+              "name": { "$ref": "#/$defs/label" },
+              "peers": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "lastHandshakeAgeS", "keepalive", "rxBytes", "txBytes"],
+                  "properties": {
+                    "name": { "$ref": "#/$defs/label" },
+                    "lastHandshakeAgeS": { "oneOf": [{ "$ref": "#/$defs/counter" }, { "type": "null" }] },
+                    "keepalive": { "type": "boolean" },
+                    "rxBytes": { "$ref": "#/$defs/counter" },
+                    "txBytes": { "$ref": "#/$defs/counter" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "error" } } },
+      "then": { "properties": { "interfaces": { "maxItems": 0 } } }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "units"],
+      "properties": {
+        "status": { "$ref": "#/$defs/status" },
+        "units": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "scope", "load", "active", "sub", "result", "sinceS"],
+            "properties": {
+              "id": { "$ref": "#/$defs/label" },
+              "scope": { "enum": ["system", "user"] },
+              "load": { "$ref": "#/$defs/word" },
+              "active": { "$ref": "#/$defs/word" },
+              "sub": { "$ref": "#/$defs/word" },
+              "result": { "$ref": "#/$defs/word" },
+              "sinceS": { "oneOf": [{ "$ref": "#/$defs/counter" }, { "type": "null" }] }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "error" } } },
+      "then": { "properties": { "units": { "maxItems": 0 } } }
+    },
+    "tern": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "hosts"],
+      "properties": {
+        "status": { "$ref": "#/$defs/status" },
+        "hosts": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "version", "sessionCount", "panes", "working", "clients"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "version": { "$ref": "#/$defs/label" },
+              "sessionCount": { "$ref": "#/$defs/counter" },
+              "sessions": {
+                "description": "Present only when the reporter's sessionNames option is \"names\".",
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "shown", "tabs"],
+                  "properties": {
+                    "name": { "$ref": "#/$defs/label" },
+                    "shown": { "type": "boolean" },
+                    "tabs": { "$ref": "#/$defs/counter" }
+                  }
+                }
+              },
+              "panes": { "$ref": "#/$defs/counter" },
+              "working": { "$ref": "#/$defs/counter" },
+              "clients": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "window", "via", "peer"],
+                  "properties": {
+                    "kind": { "enum": ["window", "remote"] },
+                    "window": { "$ref": "#/$defs/label" },
+                    "via": { "enum": ["local", "wg-tern", "fleet", "relay", "direct"] },
+                    "peer": {
+                      "description": "null when the client has no name the reporter may send: always for a client that names itself when sessionNames is \"counts-only\".",
+                      "oneOf": [
+                        { "type": "null" },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["name", "source"],
+                          "properties": {
+                            "name": { "$ref": "#/$defs/label" },
+                            "source": { "enum": ["inventory", "claimed"] }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["section", "stage", "reason"],
+        "properties": {
+          "section": { "type": "string", "pattern": "^(wireguard|services|tern\\.[a-z0-9-]{1,32})$" },
+          "stage": { "enum": ["collect", "handoff"] },
+          "reason": { "enum": ["unavailable", "timeout", "exit-failure", "no-output", "oversize", "not-regular-file", "invalid", "unknown-peer-name"] }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "stage": { "const": "collect" },
+              "reason": { "enum": ["unavailable", "timeout", "exit-failure", "no-output"] }
+            }
+          },
+          {
+            "properties": {
+              "stage": { "const": "handoff" },
+              "reason": { "enum": ["oversize", "not-regular-file", "invalid", "unknown-peer-name"] }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "status": { "enum": ["ok", "stale", "error"] },
+    "id": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
+    "label": { "type": "string", "pattern": "^[A-Za-z0-9 ._:@+-]{1,48}$" },
+    "word": { "type": "string", "pattern": "^[a-z-]{1,24}$" },
+    "counter": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+  }
+}

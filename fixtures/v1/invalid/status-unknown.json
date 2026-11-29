@@ -1,0 +1,164 @@
+{
+  "schema": "socle.fleet-status/v1",
+  "host": "machine-1",
+  "collectedAt": "2030-01-02T03:04:05Z",
+  "wireguard": {
+    "status": "ok",
+    "interfaces": [
+      {
+        "name": "wg-a",
+        "peers": [
+          {
+            "name": "peer-1",
+            "lastHandshakeAgeS": 37,
+            "keepalive": true,
+            "rxBytes": 7301,
+            "txBytes": 51
+          },
+          {
+            "name": "peer-2",
+            "lastHandshakeAgeS": 913,
+            "keepalive": false,
+            "rxBytes": 128,
+            "txBytes": 64
+          },
+          {
+            "name": "peer-3",
+            "lastHandshakeAgeS": null,
+            "keepalive": false,
+            "rxBytes": 0,
+            "txBytes": 0
+          },
+          {
+            "name": "unknown",
+            "lastHandshakeAgeS": 12,
+            "keepalive": false,
+            "rxBytes": 5,
+            "txBytes": 6
+          }
+        ]
+      },
+      {
+        "name": "wg-b",
+        "peers": []
+      }
+    ]
+  },
+  "services": {
+    "status": "degraded",
+    "units": [
+      {
+        "id": "example-daemon",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-job",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "exited",
+        "result": "success",
+        "sinceS": 17
+      },
+      {
+        "id": "example-broken",
+        "scope": "system",
+        "load": "loaded",
+        "active": "failed",
+        "sub": "failed",
+        "result": "exit-code",
+        "sinceS": null
+      },
+      {
+        "id": "example-missing",
+        "scope": "system",
+        "load": "not-found",
+        "active": "inactive",
+        "sub": "dead",
+        "result": "success",
+        "sinceS": null
+      },
+      {
+        "id": "example-user-unit",
+        "scope": "user",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 3333
+      }
+    ]
+  },
+  "tern": {
+    "status": "ok",
+    "hosts": [
+      {
+        "id": "host-a",
+        "version": "1.2.3",
+        "sessionCount": 2,
+        "sessions": [
+          {
+            "name": "session-1",
+            "shown": true,
+            "tabs": 1
+          },
+          {
+            "name": "session-2 a_b",
+            "shown": false,
+            "tabs": 3
+          }
+        ],
+        "panes": 4,
+        "working": 1,
+        "clients": [
+          {
+            "kind": "remote",
+            "window": "first",
+            "via": "wg-tern",
+            "peer": {
+              "name": "peer-1",
+              "source": "inventory"
+            }
+          },
+          {
+            "kind": "window",
+            "window": "first",
+            "via": "local",
+            "peer": null
+          }
+        ]
+      },
+      {
+        "id": "host-b",
+        "version": "1.2.3",
+        "sessionCount": 1,
+        "sessions": [
+          {
+            "name": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "shown": true,
+            "tabs": 2
+          }
+        ],
+        "panes": 1,
+        "working": 0,
+        "clients": [
+          {
+            "kind": "remote",
+            "window": "second",
+            "via": "relay",
+            "peer": {
+              "name": "device-x",
+              "source": "claimed"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "errors": []
+}
