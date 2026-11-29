@@ -572,6 +572,15 @@ class SenderFailures(unittest.TestCase):
             self.assertEqual(code, 1)
             self.one_event(lines, "sign", "key-missing")
 
+    def test_a_credential_directory_without_the_key_file_is_key_missing_not_key_invalid(self):
+        (self.m.credentials / "signing-key").unlink()
+        self.assertTrue(self.m.credentials.is_dir())
+        with support.Stub(Path(self.tmp.name)) as stub:
+            code, lines = self.m.run(stub)
+            self.assertEqual(code, 1)
+            self.one_event(lines, "sign", "key-missing")
+            self.assertEqual(stub.requests, [])
+
     def test_a_key_that_is_not_a_key(self):
         (self.m.credentials / "signing-key").write_bytes(b"this is not a key\n")
         with support.Stub(Path(self.tmp.name)) as stub:

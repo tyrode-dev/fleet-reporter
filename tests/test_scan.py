@@ -32,6 +32,7 @@ PLANTED = {
     "address-outside-documentation-range": "peer at " + dotted(10, 1, 2, 3),
     "address-ipv6-compressed": "peer " + ":".join(["2001", "db9", "0", "0", "0", "0", "0", ""]) + ":",
     "address-ipv6-unspecified": "listen on " + ":" + ":" + " all",
+    "address-ipv6-unspecified-url-host": "listen on http://[" + ":" * 2 + "]:8080/",
     "mac-address": "mac " + ":".join(["02", "00", "5e", "10", "00", "01"]),
     "home-path": "path " + "/" + "home" + "/someone/project",
     "endpoint-outside-allowed-hosts": "https://" + "admin." + "machine-1" + INVALID + "/api",
@@ -43,6 +44,7 @@ RULE = {
     "key-shaped-value-after-equals": "key-shaped-value",
     "address-ipv6-compressed": "address-outside-documentation-range",
     "address-ipv6-unspecified": "address-outside-documentation-range",
+    "address-ipv6-unspecified-url-host": "address-outside-documentation-range",
 }
 
 

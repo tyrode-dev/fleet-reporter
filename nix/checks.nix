@@ -26,6 +26,23 @@ let
   unittest = files: ''
     python3 -B -m unittest discover -s tests -p '${files}' -v
   '';
+
+  # Every test file belongs to exactly one check; `test-coverage` fails when one belongs to none, or when a check
+  # names a file that does not exist, so a test cannot be added without the merge gate running it.
+  testFiles = {
+    format = [ "test_format.py" ];
+    sender = [
+      "test_children.py"
+      "test_collectors.py"
+      "test_fragments.py"
+      "test_labels.py"
+      "test_sender.py"
+    ];
+    hardening = [ "test_hardening.py" ];
+    scan = [ "test_scan.py" ];
+    module = [ "test_module.py" ];
+  };
+  runAll = name: pkgs.lib.concatMapStrings (f: unittest f) testFiles.${name};
 in
 {
   # The published schema and fixtures hash to the recorded value; the vectors are the recorded copy.
@@ -49,13 +66,11 @@ in
   '';
 
   # The reference validator against the published fixtures, and the schema file against both.
-  format = check "format" [ python ] (unittest "test_format.py");
+  format = check "format" [ python ] (runAll "format");
 
   # Assembly and signing against the fixtures; hostile fragments; terminal events; settle-once; the published signature vectors; the leak check.
   sender = check "sender" ([ python ] ++ tools) ''
-    ${unittest "test_children.py"}
-    ${unittest "test_collectors.py"}
-    ${unittest "test_sender.py"}
+    ${runAll "sender"}
   '';
 
   # MemoryDenyWriteExecute and the system-call filter against the programs of this repository.
@@ -70,7 +85,7 @@ in
         ++ tools
       )
       ''
-        python3 -B -m unittest discover -s tests -p 'test_hardening.py' -v 2>&1 | tee hardening.log
+        python3 -B -m unittest discover -s tests -p '${builtins.head testFiles.hardening}' -v 2>&1 | tee hardening.log
         # A skipped probe is unverified, not passed.
         if grep -q skipped hardening.log; then
           echo "a hardening probe was skipped"
@@ -81,8 +96,29 @@ in
   # The scan AGENTS.md promises, run on the repository, and its test on planted examples.
   scan = check "scan" [ python ] ''
     python3 -B tools/scan.py .
-    ${unittest "test_scan.py"}
+    ${runAll "scan"}
   '';
+
+  # Every tests/test_*.py is run by some check, and every file a check names exists.
+  test-coverage =
+    let
+      named = pkgs.lib.concatLists (builtins.attrValues testFiles);
+    in
+    check "test-coverage" [ pkgs.coreutils pkgs.diffutils ] ''
+      printf '%s\n' ${pkgs.lib.escapeShellArgs named} | sort > named.txt
+      ( cd tests && ls test_*.py ) | sort > present.txt
+      if ! diff named.txt present.txt; then
+        echo "tests/test_*.py and the files the checks run differ (left: named by a check, right: present)"
+        exit 1
+      fi
+      # The guard itself: a test file no check names must be found.
+      touch tests/test_unnamed.py
+      ( cd tests && ls test_*.py ) | sort > present2.txt
+      if diff -q named.txt present2.txt >/dev/null; then
+        echo "the coverage guard did not notice an unnamed test file"
+        exit 1
+      fi
+    '';
 
   # The module evaluates, and what it declares is what the specification says.
   module =
@@ -94,7 +130,7 @@ in
     in
     check "module" [ python ] ''
       export MODULE_REPORT=${pkgs.writeText "module-report.json" (builtins.toJSON report)}
-      ${unittest "test_module.py"}
+      ${runAll "module"}
     '';
 
   style = check "style" [ pkgs.ruff pkgs.nixfmt pkgs.findutils pkgs.shellcheck ] ''
