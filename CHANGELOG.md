@@ -4,6 +4,8 @@ The snapshot format is versioned (`socle.fleet-status/v1`). A change that a rece
 
 ## Unreleased
 
+- The owner's procedure: `tools/owner_run.py` (the whole by-hand run, started only by a person at a terminal, removing what it created), `tools/hand_run.py` (judges collectors by their fragments, never loads the production credential) and `tools/stub_receiver.py` (refuses partial or user-units-unread snapshots, private new output directory), with `tests/test_tools.py`; the README says step by step what to run.
+
 The module, the units, the sender and the checks: see `README.md`.
 
 - The module's options are those of the work item plus `denyAddresses` (the ranges the sending unit cannot reach, because the overlays' ranges are the machine's to name) and, per Tern host, `readsHome` and `readsUserUnits`; the peer table is `peerTable` with a `wireguard` part (interface, key, name, `alwaysOn`) and an `overlay` part (address, name).

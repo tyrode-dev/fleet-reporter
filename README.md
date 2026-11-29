@@ -98,7 +98,7 @@ All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges
 | Recorded as working in the transient-unit experiment on the real machine (specification §4) | the wireguard unit's dynamic user with only `CAP_NET_ADMIN`, `IPAddressDeny=any`, `AF_NETLINK AF_UNIX` (read both interfaces, no TCP, no `/run/secrets`); the Tern collectors with no IP network; the sender as a dynamic user without capability reaching an HTTPS endpoint, with the fragment directory's group; `StandardOutput=truncate:` into a root `0750` directory and `LimitFSIZE=65536`; `ProtectSystem=strict` |
 | This repository's checks (`tests/test_hardening.py`) | `MemoryDenyWriteExecute`: the program, `openssl`, `curl` and stand-ins for `wg` and `tern` run with the kernel's write-xor-execute rule on (`PR_SET_MDWE`, the rule systemd switches on), and the rule is shown to be in force. `SystemCallFilter=@system-service`: every system call of a full tick, traced with `strace`, is in the set `systemd-analyze syscall-filter @system-service` prints |
 | The specification's design, not run on a real machine | the remaining sandboxing settings; `CapabilityBoundingSet=` empty on the sender and the Tern collectors; the sender's `IPAddressDeny` of link-local and multicast |
-| Waits for the owner (below) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
+| Waits for the owner (below, `tools/owner_run.py`) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
 
 ### Hand-off and failures
 
@@ -188,16 +188,49 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 
 ## Waiting for the owner
 
-Two acceptance lines of the work item need the real machine and the real Tern binary and are **not** part of this pull request: a separate pull request will carry the procedure that runs them (against a local stub receiver and a throwaway key, never the real signing key or the real instance).
+Two acceptance lines of the work item need the real machine and the real Tern binary and are not run by the checks:
 
-1. `MemoryDenyWriteExecute` and `SystemCallFilter` confirmed against the real Tern binary, or dropped from the Tern collectors with the reason recorded here.
+1. `MemoryDenyWriteExecute` and `SystemCallFilter` confirmed against the real Tern binary, or dropped from the Tern collectors with the reason recorded below.
 2. The snapshot of the real machine matches the schema and its leak check is clean, from a complete collection.
 
-The same run is also where the settings marked `[owner]` in `nix/module.nix` get confirmed: the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`), the sender's masked directories, and name resolution of the real endpoint under the sender's address-family filter.
+One command runs both, and the settings marked `[owner]` in `nix/module.nix`, before anything is activated. It uses a local stub receiver and a throwaway key: the real signing key is never loaded and the real instance is never contacted. Nothing in it is specific to a machine: every name it needs is an argument or is read from the system when it runs.
+
+### What to run, step by step
+
+1. **Build the units without activating anything.** In a checkout of the machine's configuration that declares the module:
+
+   ```sh
+   TOP=$(nix build --no-link --print-out-paths .#nixosConfigurations.<machine>.config.system.build.toplevel)
+   ```
+
+2. **Open a terminal on the machine and start the run** from a checkout of this repository, as root, with the units and the host of the real endpoint (it is only resolved, never contacted):
+
+   ```sh
+   sudo python3 tools/owner_run.py --units-dir "$TOP/etc/systemd/system" --endpoint-host <host of the real endpoint>
+   ```
+
+   Optional: `--key-id <id>` (default `owner-run`; it only names the throwaway key to the stub).
+3. **Type the machine's host name when asked.** The run refuses to start (printing `refused: <reason>` and creating nothing) unless: it runs as root; standard input and output are terminals; no automation marker (`CI`, `GITHUB_ACTIONS`, `NONINTERACTIVE`, `TERM=dumb`) is set; and what you type equals the host name the system reports. That stops an unattended or scripted run from starting by accident; it is not authentication. It never asks for, reads out or prints a secret.
+4. **Wait.** It does the following, in this order, and stops at the first part it cannot do:
+   - refuses (`refused: fragment-directory-exists`) when the directory the units write their fragments to already exists, so a running reporter's fragments can never be truncated;
+   - creates the group `fleet-status` if it is missing, and that directory, exclusively, and records that it did so before any interrupt can be delivered;
+   - collects an inventory of what must never appear in a snapshot (the machine's peer keys, endpoints, allowed addresses, account name and home path) and stops with `inventory: FAILED <wg-peers|wg-endpoints|wg-allowed-ips|inventory-empty|account-name|home-path>` if any part is missing;
+   - runs each Tern collector four times (all settings, without `MemoryDenyWriteExecute`, without `SystemCallFilter`, without both) and each collector once more, judging every run by the fragment it wrote, not by its exit status;
+   - runs the sender against the stub with the throwaway key;
+   - runs the sender, still with a throwaway key, with a missing key (it must report exactly one `sign/key-missing` event and exit non-zero), checks the masked paths against the expected set and that they are unreadable inside the sender's sandbox (with a control directory that shows masking works at all), and resolves the real endpoint host inside the sandbox;
+   - removes what it created, whatever happened: known files one by one, then `rmdir` (never a recursive removal), the group only if it created it. A directory that still holds a file the run did not create, or a group that cannot be removed, fails the run.
+5. **Read the result.** It prints one line per step, ending with `PASSED` or `FAILED: <n> step(s)`; the exit status is 0 only for `PASSED`. A line is a fixed step name, the dropped setting (`(nothing)` for none) and `ok` or `FAILED exit=<n> <code>`. The codes are fixed: `fragment-error-marker`, `fragment-empty`, `fragment-not-json`, `no-fragment`, `fragment-schema:<rule code>`, `user-units-unread`, `user-units-missing`, `probe-control-unreadable`, `masked-path-readable`, `mask-set-differs`, `key-directory-absent`, `mask-mechanism-ineffective`, `left-behind:<what>`. Counts are numbers (`inventory: ok (<n> literals)`, `schema=<n> leaks=<n> errors=<n> userUnitsUnread=<n>`). **Nothing a collector wrote, no key, no address and no path of the machine is printed.**
+6. **Record the matrix** in the table below from the `hardening matrix` lines. A setting under which a Tern collector fails while it succeeds without it is dropped from that collector in `nix/module.nix` with the reason written here; a setting that passes is confirmed.
+
+A passing run looks like this (abbreviated): `inventory: ok (<n> literals)`; every `hardening matrix: <unit>` line `ok` for the four variants of every Tern unit; every `collector:` line `ok`; `sender: post to the stub ok`; `stub verdict: complete, schema-valid, no leaks ok`; `sender: a missing key is reported once as key-missing ok`; `sender: the masked paths are the expected set ok`; `sender: the key's directory exists to be probed ok`; the mask probe and both controls `ok`; `sender: the endpoint host resolves under the filter ok`; and `PASSED`.
+
+A collection counts as complete only when the stub answers 204 for a snapshot with no entry in `errors`, no leak, and user units that were really read: a Tern host declared to read user units whose rows are all `unknown` (the collector's fallback when the user manager does not answer) fails the run.
 
 | Unit | All settings | Without MDWE | Without syscall filter | Without both |
 |---|---|---|---|---|
 | `fleet-status-tern-<id>` for each Tern host | not run | not run | not run | not run |
+
+The pieces are also usable alone: `tools/hand_run.py` (one unit, `--matrix`, `--exec`; it refuses to run a unit that has a credential unless given a throwaway key with `--signing-key`) and `tools/stub_receiver.py` (the stub; `--allow-partial` accepts a partial snapshot; its output directory must not exist and is created private).
 
 ## Maintaining
 

@@ -37,6 +37,7 @@ let
       "test_fragments.py"
       "test_labels.py"
       "test_sender.py"
+      "test_tools.py"
     ];
     hardening = [ "test_hardening.py" ];
     scan = [ "test_scan.py" ];
