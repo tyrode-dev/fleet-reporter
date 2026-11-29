@@ -1,6 +1,7 @@
 """Values taken from a daemon's answer, reduced to what the snapshot may carry.
 
-A label that looks like an address is never emitted, whatever the daemon called it: names and states only.
+A label that looks like an address, or like an endpoint (a host and a port), is never emitted, whatever the
+daemon called it: names and states only.
 """
 
 from __future__ import annotations
@@ -12,6 +13,10 @@ from typing import Any
 from .format import normalise_label
 
 ADDRESS_CHARS = re.compile(r"[0-9A-Fa-f:.]+")
+#: A host and a port: a host made of letters, digits, dots and hyphens that contains a letter (so a time such as
+#: `10:30` or a ratio is not one), a colon with nothing between, and a port of two to five digits, 10 to 65535.
+#: The host may have any number of labels, so `localhost:443` counts as well as `db.example.test:8080`.
+ENDPOINT = re.compile(r"(?<![A-Za-z0-9.-])(?=[A-Za-z0-9.-]*[A-Za-z])[A-Za-z0-9.-]+:([1-9][0-9]{1,4})(?![0-9A-Za-z])")
 WINDOW_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,23}")
 
@@ -33,12 +38,17 @@ def looks_like_address(text: str) -> bool:
     return False
 
 
+def looks_like_endpoint(text: str) -> bool:
+    """Whether any part of `text` is a host followed by a port (`localhost:443`, `(db:5432)`, `see db:80.`)."""
+    return any(int(m.group(1)) <= 65535 for m in ENDPOINT.finditer(text))
+
+
 def safe_label(value: Any) -> str:
-    """A name: a string, normalised to the schema's set, and never address-shaped. Anything else is `_`."""
+    """A name: a string, normalised to the schema's set, never address- or endpoint-shaped. Else `_`."""
     if not isinstance(value, str):
         return "_"
     label = normalise_label(value)
-    return "_" if looks_like_address(label) else label
+    return "_" if looks_like_address(label) or looks_like_endpoint(label) else label
 
 
 def window_word(value: Any) -> str:

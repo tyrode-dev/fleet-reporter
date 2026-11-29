@@ -4,6 +4,8 @@ The snapshot format is versioned (`socle.fleet-status/v1`). A change that a rece
 
 ## Unreleased
 
+- A host and a port (`localhost:443`, `db.example.test:8080`: a host with at least one letter, any number of labels, a colon directly followed by two to five digits from 10 to 65535) is treated like an address in a label: the collector reduces it to `_` and the sender, with its own separate test, refuses a fragment that carries one. A colon and digits in another form (`10:30:45`, `Note: 443`, `key:value`, `x:5`) is kept. The format and its fixtures are unchanged.
+
 The module, the units, the sender and the checks: see `README.md`.
 
 - The module's options are those of the work item plus `denyAddresses` (the ranges the sending unit cannot reach, because the overlays' ranges are the machine's to name) and, per Tern host, `readsHome` and `readsUserUnits`; the peer table is `peerTable` with a `wireguard` part (interface, key, name, `alwaysOn`) and an `overlay` part (address, name).

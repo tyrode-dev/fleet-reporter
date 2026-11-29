@@ -415,6 +415,21 @@ class Tern(unittest.TestCase):
         self.assertEqual([s["name"] for s in self.hostile(sessions)["sessions"]], ["_", "_"])
         self.assertEqual(self.hostile(claimed)["clients"][1]["peer"], {"name": "_", "source": "claimed"})
 
+    def test_a_host_and_a_port_as_a_session_name_never_reaches_the_fragment(self):
+        def endpoint(i):
+            i["sessions"][0]["name"] = "localhost:443"
+            i["sessions"][1]["name"] = "see db.example.test:5432."
+
+        out = self.hostile(endpoint)
+        self.assertEqual([s["name"] for s in out["sessions"]], ["_", "_"])
+        text = json.dumps(out)
+        for leak in ("localhost", "443", "db.example", "5432"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+        # A name that merely has a colon and digits in another form is kept.
+        kept = self.hostile(lambda i: i["sessions"][0].update(name="standup 10:30:45 notes"))
+        self.assertEqual(kept["sessions"][0]["name"], "standup 10:30:45 notes")
+
     def test_a_version_that_is_an_address_is_replaced(self):
         self.assertEqual(self.hostile(lambda i: None, version="tern " + "192.0.2.3")["version"], "unknown")
         self.assertEqual(self.hostile(lambda i: None, version="tern a/b")["version"], "unknown")

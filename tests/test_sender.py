@@ -451,6 +451,34 @@ class Hostile(unittest.TestCase):
                     self.m.fragment("tern-host-a.json", bad)
                     self.expect("tern.host-a", "handoff", "invalid")
 
+    def test_a_host_and_a_port_is_refused_in_every_label_whatever_the_host(self):
+        for text in ("localhost:443", "db.example.test:8080", "see db:5432.", "(localhost:443)"):
+            for where in ("session", "peer"):
+                with self.subTest(text=text, where=where):
+                    self.stub.requests.clear()
+                    bad = json.loads(json.dumps(self.host_fragment("host-a")))
+                    if where == "session":
+                        bad["sessions"][0]["name"] = text
+                    else:
+                        bad["clients"][0]["peer"] = {"name": text, "source": "claimed"}
+                    self.m.fragment("tern-host-a.json", bad)
+                    self.expect("tern.host-a", "handoff", "invalid")
+
+    def test_a_host_and_a_port_is_refused_as_a_tunnel_name_too(self):
+        self.m.wireguard_interfaces = ["wg-a", "localhost:443"]
+        self.m.fragment("wireguard.json", self.wg_fragment("localhost:443"))
+        self.expect("wireguard", "handoff", "invalid")
+
+    def test_a_colon_and_digits_in_another_form_is_accepted(self):
+        for text in ("standup 10:30:45 notes", "Note: 443", "key:value", "x:5", "ratio 1:25"):
+            with self.subTest(text=text):
+                self.stub.requests.clear()
+                good = self.host_fragment("host-a")
+                good["sessions"][0]["name"] = text
+                self.m.fragment("tern-host-a.json", good)
+                code, lines = self.m.run(self.stub)
+                self.assertEqual((code, lines), (0, []))
+
     def test_time_like_and_ordinary_labels_are_not_taken_for_addresses(self):
         good = self.host_fragment("host-a")
         good["sessions"][0]["name"] = "standup 10:30:45 notes"

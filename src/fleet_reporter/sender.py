@@ -94,7 +94,7 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
         declared_interfaces = set(cfg.wireguard_interfaces)
         names = [i["name"] for i in data["interfaces"]]
         names += [p["name"] for i in data["interfaces"] for p in i["peers"]]
-        if any(_address_shaped(name) for name in names):
+        if any(_address_shaped(name) or _endpoint_shaped(name) for name in names):
             raise FragmentError("handoff", "invalid")
         if any(i["name"] not in declared_interfaces for i in data["interfaces"]):
             raise FragmentError("handoff", "invalid")
@@ -113,7 +113,7 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
         # A carrier that answered must carry the units it is declared to read (its failure is `unknown` rows, sent
         # as such by the collector, never an omission).
         raise FragmentError("handoff", "invalid")
-    if any(_address_shaped(label) for label in _labels(data)):
+    if any(_address_shaped(label) or _endpoint_shaped(label) for label in _labels(data)):
         raise FragmentError("handoff", "invalid")
     for client in data["clients"]:
         if client["via"] == "fleet":
@@ -129,6 +129,36 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
 
 
 _ADDRESS_CHARS = re.compile(r"[^0-9A-Fa-f:.]+")
+
+
+_ENDPOINT_PIECES = re.compile(r"[^A-Za-z0-9.:-]+")
+
+
+def _endpoint_shaped(text: str) -> bool:
+    """The sender's own test for a host and a port inside a label (it does not rely on the collector's).
+
+    Rule: a host made of letters, digits, dots and hyphens, with at least one letter, directly followed by a colon
+    and a port of two to five digits (10 to 65535, no leading zero) that is not itself followed by a letter or
+    digit. The host may have any number of labels. `10:30:45`, `Note: 443`, `key:value` and `x:5` are not endpoints.
+    """
+    for piece in _ENDPOINT_PIECES.split(text):
+        for colon, char in enumerate(piece):
+            if char != ":":
+                continue
+            host = piece[:colon].rsplit(":", 1)[-1]
+            port = piece[colon + 1 :]
+            digits = port[: len(port) - len(port.lstrip("0123456789"))]
+            after = port[len(digits) :][:1]
+            if (
+                any(c.isalpha() for c in host)
+                and host.isascii()
+                and 2 <= len(digits) <= 5
+                and digits[0] != "0"
+                and int(digits) <= 65535
+                and not after.isalnum()
+            ):
+                return True
+    return False
 
 
 def _address_shaped(text: str) -> bool:
