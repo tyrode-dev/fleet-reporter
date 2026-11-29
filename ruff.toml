@@ -9,6 +9,3 @@ select = ["E", "F", "I", "B", "UP", "S"]
 "tests/*" = ["S101", "S603", "S607", "S108", "E402", "I001", "E501"]
 # The fixture notes are long sentences.
 "tools/make_fixtures.py" = ["E501"]
-# By-hand tools run fixed commands by design.
-"tools/stub_receiver.py" = ["S603", "S607"]
-"tools/hand_run.py" = ["S603", "S607"]

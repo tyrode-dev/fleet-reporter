@@ -249,34 +249,6 @@ class Configuration(unittest.TestCase):
         self.assertEqual(exec_config("fleet-status-tern-host-a")["userUnits"], [])
 
 
-class ByHandTools(unittest.TestCase):
-    """tools/hand_run.py reads the unit files the module really generates."""
-
-    def test_every_generated_unit_converts_and_keeps_its_hardening(self):
-        import sys
-
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-        import hand_run
-
-        for name, unit in UNITS.items():
-            with self.subTest(name):
-                props, exec_start = hand_run.service_properties(unit["text"])
-                keys = [k for k, _ in props]
-                self.assertEqual(exec_start, unit["serviceConfig"]["ExecStart"])
-                for setting in (
-                    "MemoryDenyWriteExecute",
-                    "SystemCallFilter",
-                    "ProtectSystem",
-                    "NoNewPrivileges",
-                    "TimeoutStartSec",
-                ):
-                    self.assertIn(setting, keys)
-                full = hand_run.command(name, props, exec_start, set())
-                dropped = hand_run.command(name, props, exec_start, set(hand_run.MATRIX_SETTINGS))
-                self.assertIn("MemoryDenyWriteExecute=true", full)
-                self.assertEqual(len(full) - len(dropped), 4)
-
-
 class Footprint(unittest.TestCase):
     def test_enabling_adds_units_a_group_and_a_tmpfiles_rule_and_nothing_else(self):
         d = REPORT["diffEnabled"]

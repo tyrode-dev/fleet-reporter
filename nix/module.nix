@@ -188,13 +188,13 @@ let
       # [owner] An empty default of the same credential: when the key file is missing the manager can still start the
       # unit, the sender sees an empty credential and reports `sign/key-missing`, and it never signs with a fallback
       # (an empty file is refused). LoadCredential takes priority over SetCredential (systemd.exec). Confirmed by the
-      # by-hand run of this unit with a missing key (README).
+      # by-hand run of this unit with a missing key (README, "Waiting for the owner").
       SetCredential = "signing-key:";
       # [spec] The directory that holds the key, and its siblings, are not visible to the sender; only the credential
-      # the manager hands over is. [owner] Confirmed by the by-hand run (README).
+      # the manager hands over is. [owner] Confirmed by the by-hand run (README, "Waiting for the owner").
       InaccessiblePaths = [ keyDir ];
       # [spec] No AF_NETLINK: the sender holds no capability and has no business with interfaces. [owner] Name
-      # resolution of the real endpoint under this filter is exercised by the by-hand run of this unit (README).
+      # resolution of the real endpoint under this filter is exercised by the by-hand run of this unit (README, "Waiting for the owner").
       RestrictAddressFamilies = [
         "AF_INET"
         "AF_INET6"

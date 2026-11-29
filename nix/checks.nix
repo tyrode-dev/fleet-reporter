@@ -56,7 +56,6 @@ in
     ${unittest "test_children.py"}
     ${unittest "test_collectors.py"}
     ${unittest "test_sender.py"}
-    ${unittest "test_tools.py"}
   '';
 
   # MemoryDenyWriteExecute and the system-call filter against the programs of this repository.

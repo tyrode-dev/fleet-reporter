@@ -13,7 +13,6 @@ The module, the units, the sender and the checks: see `README.md`.
 - Values taken from a daemon's answer are reduced field by field: a window is a lower-case word or `other`, a version a version-shaped token or `unknown`, names must be strings, and a label that looks like an address is replaced by the collector and refused by the sender.
 - A fragment rewritten while it is read is refused; a WireGuard dump without an interface header is not a healthy interface with no peers; interface reads are joined before a collector answers.
 - The module refuses a collector account that is empty, numeric, root or has uid 0, and a signing key path that is not canonical, has string context, or sits in a directory the sender needs; the key's directory is made inaccessible to the sender, and an empty `SetCredential=` default lets a missing key be reported as `sign/key-missing`.
-- By-hand tools: `tools/owner_run.py` runs the whole owner procedure and removes what it created; `tools/hand_run.py` judges collectors by their fragments; `tools/stub_receiver.py` refuses partial snapshots by default.
 
 ## format-v1-rev2
 

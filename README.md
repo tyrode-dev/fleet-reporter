@@ -98,7 +98,7 @@ All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges
 | Recorded as working in the transient-unit experiment on the real machine (specification §4) | the wireguard unit's dynamic user with only `CAP_NET_ADMIN`, `IPAddressDeny=any`, `AF_NETLINK AF_UNIX` (read both interfaces, no TCP, no `/run/secrets`); the Tern collectors with no IP network; the sender as a dynamic user without capability reaching an HTTPS endpoint, with the fragment directory's group; `StandardOutput=truncate:` into a root `0750` directory and `LimitFSIZE=65536`; `ProtectSystem=strict` |
 | This repository's checks (`tests/test_hardening.py`) | `MemoryDenyWriteExecute`: the program, `openssl`, `curl` and stand-ins for `wg` and `tern` run with the kernel's write-xor-execute rule on (`PR_SET_MDWE`, the rule systemd switches on), and the rule is shown to be in force. `SystemCallFilter=@system-service`: every system call of a full tick, traced with `strace`, is in the set `systemd-analyze syscall-filter @system-service` prints |
 | The specification's design, not run on a real machine | the remaining sandboxing settings; `CapabilityBoundingSet=` empty on the sender and the Tern collectors; the sender's `IPAddressDeny` of link-local and multicast |
-| Waits for the owner (`tools/owner_run.py`, below) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
+| Waits for the owner (below) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
 
 ### Hand-off and failures
 
@@ -176,7 +176,7 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 |---|---|
 | `published-hash` | the schema and fixtures hash to `fixtures/v1/RECORDED_HASH`, and the check fails on an edited, added or removed file; the vectors are the recorded copy |
 | `format` | the reference validator and the schema file give each fixture its manifest verdict, for exactly its own reason |
-| `sender` | assembly and signing reproduce every fixture from the fragments it implies; a fragment with an error gives a valid partial snapshot; hostile fragments (symlink, FIFO, directory, oversized, malformed, foreign peer name) become error markers; every unsuccessful run emits exactly one classified event; a run settles once; the signed bytes match the vectors; `counts-only` carries no session name and `names` names and labels and nothing else; the stub receiver and the unit converter work |
+| `sender` | assembly and signing reproduce every fixture from the fragments it implies; a fragment with an error gives a valid partial snapshot; hostile fragments (symlink, FIFO, directory, oversized, malformed, foreign peer name) become error markers; every unsuccessful run emits exactly one classified event; a run settles once; the signed bytes match the vectors; `counts-only` carries no session name and `names` names and labels and nothing else; |
 | `hardening` | the program under the kernel's write-xor-execute rule, and its system calls against `@system-service` |
 | `module` | the module evaluates; its options, units, sandboxing, hand-off and footprint are as described above; misconfigurations are refused |
 | `scan` | the repository holds no key, token, address outside the documentation ranges, home path or endpoint outside a short list, and the scan fails on planted examples |
@@ -186,23 +186,12 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 
 ## Waiting for the owner
 
-Two acceptance lines need the real machine and the real Tern binary, and are not run by the checks. Both are run by hand, before activation, with one command that runs everything against a local stub receiver, uses a throwaway key (the real signing key and the real instance are never touched) and leaves nothing behind:
+Two acceptance lines of the work item need the real machine and the real Tern binary and are **not** part of this pull request: a separate pull request will carry the procedure that runs them (against a local stub receiver and a throwaway key, never the real signing key or the real instance).
 
-```sh
-# 1. In a checkout of the fleet configuration that declares the module (nothing is activated):
-TOP=$(nix build --no-link --print-out-paths .#nixosConfigurations.<machine>.config.system.build.toplevel)
-# 2. From a checkout of this repository, on the machine:
-sudo python3 tools/owner_run.py --units-dir "$TOP/etc/systemd/system" --endpoint-host <host of the real endpoint>
-```
+1. `MemoryDenyWriteExecute` and `SystemCallFilter` confirmed against the real Tern binary, or dropped from the Tern collectors with the reason recorded here.
+2. The snapshot of the real machine matches the schema and its leak check is clean, from a complete collection.
 
-`tools/owner_run.py` (it refuses to start when `/run/fleet-status` already exists, so it can never truncate a running reporter's fragments):
-
-1. creates the group `fleet-status` and `/run/fleet-status` only when they are missing, and removes exactly what it created at the end, with the stub, the throwaway key and its private working directory, whatever happened;
-2. runs each Tern collector four times with its real unit properties (all settings, without `MemoryDenyWriteExecute`, without `SystemCallFilter`, without both) and judges **every** run by the fragment the collector wrote, not by its exit status: a collector whose daemon did not answer exits 0 and leaves an error marker, and that counts as a failure;
-3. runs the WireGuard collector and the Tern collectors, then the sender against the stub with a throwaway key. The stub answers 204 only for a snapshot that is schema-valid, **complete** (no entry in `errors`: a partial snapshot is not evidence that the real collectors worked), and free of every literal in a list built from the machine itself (its peer keys, endpoint and allowed addresses, account name, home path) and of any key-, address- or path-shaped value;
-4. runs the sender with a missing key (it must report `sign/key-missing`: this exercises the module's `SetCredential=` default), checks inside the sender's sandbox that the key's directory is not readable, and resolves the real endpoint host there under the sender's address-family filter (no connection is made, nothing is posted to the real endpoint).
-
-It prints one line per run and ends with `PASSED` or `FAILED: ...`. Write the matrix result into the table below; a setting under which a Tern collector fails while it succeeds without it is dropped from that collector in `nix/module.nix` with the reason recorded here; a setting that passes is confirmed. The individual pieces are `tools/hand_run.py` (one unit, `--matrix`, `--exec`) and `tools/stub_receiver.py` (the stub; `--allow-partial` to accept a partial snapshot).
+The same run is also where the settings marked `[owner]` in `nix/module.nix` get confirmed: the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`), the sender's masked directories, and name resolution of the real endpoint under the sender's address-family filter.
 
 | Unit | All settings | Without MDWE | Without syscall filter | Without both |
 |---|---|---|---|---|
