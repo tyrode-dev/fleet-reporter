@@ -1,0 +1,49 @@
+# Changelog
+
+The snapshot format is versioned (`socle.fleet-status/v1`). A change that a receiver could notice changes the version and is described here with the action for the receiver. Revisions of the format are tagged `format-vN` (the current one is `format-v1-rev3`; `format-v1` was withdrawn and must not be used, and `format-v1-rev2` stays as published); the receiving site pins one tag.
+
+## Unreleased
+
+The module, the units, the sender and the checks: see `README.md`.
+
+- The module's options are those of the work item plus `denyAddresses` (the ranges the sending unit cannot reach, because the overlays' ranges are the machine's to name) and, per Tern host, `readsHome` and `readsUserUnits`; the peer table is `peerTable` with a `wireguard` part (interface, key, name, `alwaysOn`) and an `overlay` part (address, name).
+- The sender takes the `collect` reason of a failed collector from the unit's recorded result (`Result=timeout` is `timeout`, any other failure `exit-failure`) before it reads the fragment; an empty or missing fragment is `no-output`.
+- The fragment of a collector is the part of the schema it feeds (WireGuard: `{"interfaces": [...]}`; a Tern host: the host's entry without its `id`, plus `units` for the user units its collector reads) or `{"error": "unavailable"}` / `{"error": "timeout"}`; the Tern host id comes from the file name.
+- Only the Tern host declared as the user-unit carrier may report user units, and exactly the declared ones; a fragment that breaks this is refused on its own and the other sections still arrive. Declared user units are always listed (`unknown` states when their reader failed).
+- Values taken from a daemon's answer are reduced field by field: a window is a lower-case word or `other`, a version a version-shaped token or `unknown`, names must be strings, and a label that looks like an address is replaced by the collector and refused by the sender.
+- A fragment rewritten while it is read is refused; a WireGuard dump without an interface header is not a healthy interface with no peers; interface reads are joined before a collector answers.
+- The module refuses a collector account that is empty, numeric, root or has uid 0, and a signing key path that is not canonical, has string context, or sits in a directory the sender needs; the key's directory is made inaccessible to the sender, and an empty `SetCredential=` default lets a missing key be reported as `sign/key-missing`.
+- The sender checks a tunnel fragment's interface names against the declared interfaces and refuses address-shaped interface and peer names; it has its own test for an address inside a label (the collector's filter is a second, separate one) that finds an address whatever punctuation surrounds it, and the two are tested to agree.
+- A carrier that answers without the `units` it is declared to read is refused (a failed carrier still yields `unknown` rows), and the transport value reserved for later (`fleet`) is refused in fragments.
+- A fragment's change time is compared as well as its size and modification time; a tunnel dump whose interface line is not shaped like one (four empty columns) is not a healthy interface.
+- The sender unit masks the key's directory, the top of its tree and `/run/secrets`, each once and ignored when absent; two units with the same emitted id are refused at evaluation.
+- The scan recognises the unspecified IPv6 address standing alone.
+
+## format-v1-rev3
+
+Revision of `format-v1-rev2`; `format-v1-rev2` is not moved or deleted. Receivers that pinned it refresh `schema/` (unchanged), `fixtures/` and the recorded digest.
+
+- **Counters are compared by value everywhere.** `sessionCount` written as `0.0` with sessions listed was accepted by the reference validator while a receiver that reads numbers as JavaScript does refused it; the rule now applies to every integral spelling (`invalid/session-count-decimal-below-listed.json`).
+- New refused fixtures: 65 units (`invalid/units-65.json`) and a label that is a number (`invalid/label-not-a-string.json`).
+- The README states the parsing rules a receiver must follow, including duplicate-aware parsing of the raw body.
+
+## format-v1-rev2
+
+First published revision of the snapshot format `socle.fleet-status/v1` (an earlier publication under the tag `format-v1` was withdrawn: pin `format-v1-rev2`).
+
+- `schema/fleet-status-v1.schema.json`: the structure (JSON Schema 2020-12).
+- `src/fleet_reporter/format.py`: the reference validator with the consistency rules the schema cannot express and a stable code for every violation.
+- `fixtures/v1/`: synthetic fixtures (`valid/`, `invalid/`), `manifest.json` (verdict, violation code and whether the schema file alone refuses it), and `RECORDED_HASH`, the digest of the schema and the fixtures as defined in `tools/published-hash`.
+
+Decisions the specification (`socle.fleet-status/v1`, section 5) left open, fixed by this revision:
+
+- **Several Tern hosts.** Each Tern host is its own section `tern.<id>` for the errors list. `tern.status` is `error` when at least one declared host failed: every failed host has exactly one entry `tern.<id>` in `errors` and is absent from `tern.hosts`; the hosts that did answer are listed. It is `stale` when none failed and at least one fragment is older than 150 s, `ok` otherwise.
+- **`peer` of a client** is `null` when the client has no name the reporter may send. A client that names itself (`source: "claimed"`) is `null` when `sessionNames` is `counts-only`.
+- **Closed words.** `load`, `active`, `sub` and `result` of a unit match `[a-z-]{1,24}`; `host` and Tern host ids match `[a-z0-9-]{1,32}`; counters are integers from 0 to 2^53 - 1; `collectedAt` is `YYYY-MM-DDTHH:MM:SSZ` and a real calendar date.
+- **Limits are not all reachable at once.** With every list at its maximum the body exceeds 64 KiB, so the body limit decides first (`fixtures/v1/valid/at-limits-*.json` reach the limits one group at a time).
+- **Counters are values, not spellings.** `1.0` and `1e3` are the integers 1 and 1000, as a JSON Schema validator and JavaScript read them (`valid/counter-integral-spelling.json`); a fractional or non-finite number is refused.
+- **The limit of eight Tern hosts counts failed hosts too:** listed hosts and hosts with an entry `tern.<id>` in `errors` together are at most eight (`invalid/tern-hosts-eight-listed-and-one-failed.json`).
+- **User units.** A `services` section is `stale` when it lists user units read from a stale Tern fragment; user units that their reading host could not read are listed with every state `unknown` (`valid/partial-tern-error.json`, `valid/stale-sections.json`).
+- **Errors in a snapshot** carry the stages `collect` and `handoff` only; `sign` and `send` exist only in the journal of the machine.
+
+Action for a receiver: pin the tag `format-v1-rev2` (a receiver that copied the withdrawn tag refreshes its copy and its recorded digest). Copy, copy `schema/` and `fixtures/v1/` with the recorded hash (see `README.md`).

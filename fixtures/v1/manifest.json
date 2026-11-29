@@ -1,0 +1,416 @@
+{
+  "format": "socle.fleet-status/v1",
+  "note": "Synthetic data. `expect` is the verdict of a receiver that implements the schema and its consistency rules; `code` is the violation the reference validator reports first; `jsonSchemaRefuses` tells whether schema/fleet-status-v1.schema.json alone refuses the file (false: only the consistency rules do). `sessionNames` is the reporter option the fixture is consistent with.",
+  "fixtures": [
+    {
+      "file": "valid/counter-integral-spelling.json",
+      "expect": "valid",
+      "sessionNames": "counts-only",
+      "note": "Counters written as 1.0 and 1e3: values, not spelling, are what is checked."
+    },
+    {
+      "file": "valid/full-names.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "Every section ok; session names, a claimed device label and a 48-character label."
+    },
+    {
+      "file": "valid/counts-only.json",
+      "expect": "valid",
+      "sessionNames": "counts-only",
+      "note": "The same host with sessionNames counts-only: no sessions key, no claimed peer."
+    },
+    {
+      "file": "valid/empty-zero-states.json",
+      "expect": "valid",
+      "sessionNames": "counts-only",
+      "note": "Zero peers, zero units, zero Tern hosts, all sections ok."
+    },
+    {
+      "file": "valid/partial-tern-error.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "One Tern host failed: its entry in errors, the host not listed, tern.status error; other sections intact."
+    },
+    {
+      "file": "valid/partial-wireguard-error.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "The wireguard section refused at the handoff: status error, no interfaces, one entry."
+    },
+    {
+      "file": "valid/partial-all-sections-error.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "Every section in error with one classified entry each; two Tern hosts failed."
+    },
+    {
+      "file": "valid/stale-sections.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "Stale sections carry their last data and have no entry in errors."
+    },
+    {
+      "file": "valid/at-limits-wireguard.json",
+      "expect": "valid",
+      "sessionNames": "counts-only",
+      "note": "8 interfaces of 64 peers, the largest counter, a 32-character host. Written compactly: with every list at its maximum the body would exceed 64 KiB, so the limits cannot all be reached in one document."
+    },
+    {
+      "file": "valid/at-limits-services-and-tern.json",
+      "expect": "valid",
+      "sessionNames": "names",
+      "note": "64 units and 8 Tern hosts with 32 sessions and 32 clients each, written compactly."
+    },
+    {
+      "file": "invalid/unknown-key-top-level.json",
+      "expect": "invalid",
+      "code": "unknown-key",
+      "jsonSchemaRefuses": true,
+      "note": "An unknown key at the top level."
+    },
+    {
+      "file": "invalid/unknown-key-nested.json",
+      "expect": "invalid",
+      "code": "unknown-key",
+      "jsonSchemaRefuses": true,
+      "note": "An unknown key deep inside a peer (an endpoint, which must never exist)."
+    },
+    {
+      "file": "invalid/unknown-key-in-error-entry.json",
+      "expect": "invalid",
+      "code": "unknown-key",
+      "jsonSchemaRefuses": true,
+      "note": "An unknown key in an errors entry."
+    },
+    {
+      "file": "invalid/schema-v2.json",
+      "expect": "invalid",
+      "code": "wrong-schema",
+      "jsonSchemaRefuses": true,
+      "note": "Another schema identifier."
+    },
+    {
+      "file": "invalid/host-uppercase.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "A host outside [a-z0-9-]."
+    },
+    {
+      "file": "invalid/host-33-characters.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "A host longer than 32 characters."
+    },
+    {
+      "file": "invalid/collected-at-not-iso.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "collectedAt in another notation."
+    },
+    {
+      "file": "invalid/collected-at-not-a-date.json",
+      "expect": "invalid",
+      "code": "bad-value",
+      "jsonSchemaRefuses": false,
+      "note": "collectedAt that matches the pattern but is not a calendar date."
+    },
+    {
+      "file": "invalid/label-49-characters.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "A label of 49 characters."
+    },
+    {
+      "file": "invalid/label-forbidden-character.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "A label with a character outside the set."
+    },
+    {
+      "file": "invalid/label-accented-character.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "An accented label: the reporter replaces it by an underscore, so a receiver never sees one."
+    },
+    {
+      "file": "invalid/label-empty.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "An empty label."
+    },
+    {
+      "file": "invalid/counter-negative.json",
+      "expect": "invalid",
+      "code": "out-of-range",
+      "jsonSchemaRefuses": true,
+      "note": "A negative counter."
+    },
+    {
+      "file": "invalid/counter-float.json",
+      "expect": "invalid",
+      "code": "wrong-type",
+      "jsonSchemaRefuses": true,
+      "note": "A fractional counter."
+    },
+    {
+      "file": "invalid/counter-above-safe-integer.json",
+      "expect": "invalid",
+      "code": "out-of-range",
+      "jsonSchemaRefuses": true,
+      "note": "A counter above 2^53 - 1."
+    },
+    {
+      "file": "invalid/boolean-as-integer.json",
+      "expect": "invalid",
+      "code": "wrong-type",
+      "jsonSchemaRefuses": true,
+      "note": "A boolean written as 1."
+    },
+    {
+      "file": "invalid/missing-section.json",
+      "expect": "invalid",
+      "code": "missing-key",
+      "jsonSchemaRefuses": true,
+      "note": "The tern section is absent."
+    },
+    {
+      "file": "invalid/missing-field.json",
+      "expect": "invalid",
+      "code": "missing-key",
+      "jsonSchemaRefuses": true,
+      "note": "A peer without txBytes."
+    },
+    {
+      "file": "invalid/status-unknown.json",
+      "expect": "invalid",
+      "code": "bad-value",
+      "jsonSchemaRefuses": true,
+      "note": "A status outside ok, stale, error."
+    },
+    {
+      "file": "invalid/via-unknown.json",
+      "expect": "invalid",
+      "code": "bad-value",
+      "jsonSchemaRefuses": true,
+      "note": "A route outside the closed list."
+    },
+    {
+      "file": "invalid/peer-source-unknown.json",
+      "expect": "invalid",
+      "code": "bad-value",
+      "jsonSchemaRefuses": true,
+      "note": "A peer source outside inventory, claimed."
+    },
+    {
+      "file": "invalid/peers-65.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": true,
+      "note": "65 peers on one interface."
+    },
+    {
+      "file": "invalid/units-65.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": true,
+      "note": "65 units."
+    },
+    {
+      "file": "invalid/label-not-a-string.json",
+      "expect": "invalid",
+      "code": "wrong-type",
+      "jsonSchemaRefuses": true,
+      "note": "A label that is a number, not a string."
+    },
+    {
+      "file": "invalid/interfaces-9.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": true,
+      "note": "9 interfaces."
+    },
+    {
+      "file": "invalid/sessions-33.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": true,
+      "note": "33 sessions on one host."
+    },
+    {
+      "file": "invalid/error-section-with-data.json",
+      "expect": "invalid",
+      "code": "error-section-has-data",
+      "jsonSchemaRefuses": true,
+      "note": "A section in error that still lists interfaces."
+    },
+    {
+      "file": "invalid/error-section-without-entry.json",
+      "expect": "invalid",
+      "code": "error-without-entry",
+      "jsonSchemaRefuses": false,
+      "note": "A section in error with no entry in errors."
+    },
+    {
+      "file": "invalid/entry-for-ok-section.json",
+      "expect": "invalid",
+      "code": "entry-without-error-section",
+      "jsonSchemaRefuses": false,
+      "note": "An errors entry for a section whose status is ok."
+    },
+    {
+      "file": "invalid/two-entries-for-one-section.json",
+      "expect": "invalid",
+      "code": "entry-not-single",
+      "jsonSchemaRefuses": false,
+      "note": "Two errors entries for one section."
+    },
+    {
+      "file": "invalid/tern-host-listed-and-failed.json",
+      "expect": "invalid",
+      "code": "tern-host-listed-and-failed",
+      "jsonSchemaRefuses": false,
+      "note": "A Tern host that is both listed and has an error entry."
+    },
+    {
+      "file": "invalid/tern-error-without-entry.json",
+      "expect": "invalid",
+      "code": "error-without-entry",
+      "jsonSchemaRefuses": false,
+      "note": "tern.status error with no tern.* entry."
+    },
+    {
+      "file": "invalid/tern-ok-with-entry.json",
+      "expect": "invalid",
+      "code": "entry-without-error-section",
+      "jsonSchemaRefuses": false,
+      "note": "A tern.* entry while tern.status is ok."
+    },
+    {
+      "file": "invalid/error-stage-send.json",
+      "expect": "invalid",
+      "code": "bad-stage-reason",
+      "jsonSchemaRefuses": true,
+      "note": "Stage send never appears in a snapshot."
+    },
+    {
+      "file": "invalid/error-reason-for-another-stage.json",
+      "expect": "invalid",
+      "code": "bad-stage-reason",
+      "jsonSchemaRefuses": true,
+      "note": "A reason that belongs to the handoff stage under collect."
+    },
+    {
+      "file": "invalid/error-reason-unknown.json",
+      "expect": "invalid",
+      "code": "bad-stage-reason",
+      "jsonSchemaRefuses": true,
+      "note": "A reason outside the closed list."
+    },
+    {
+      "file": "invalid/error-section-unknown.json",
+      "expect": "invalid",
+      "code": "unknown-section",
+      "jsonSchemaRefuses": true,
+      "note": "An errors entry for a section that does not exist."
+    },
+    {
+      "file": "invalid/session-count-below-listed.json",
+      "expect": "invalid",
+      "code": "count-below-listed",
+      "jsonSchemaRefuses": false,
+      "note": "sessionCount smaller than the number of sessions listed."
+    },
+    {
+      "file": "invalid/tern-hosts-eight-listed-and-one-failed.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": false,
+      "note": "Eight Tern hosts listed and a ninth, failed one: the failed hosts count toward the limit of eight."
+    },
+    {
+      "file": "invalid/tern-host-duplicate-id.json",
+      "expect": "invalid",
+      "code": "duplicate-entry",
+      "jsonSchemaRefuses": false,
+      "note": "Two Tern hosts with one id."
+    },
+    {
+      "file": "invalid/interface-duplicate-name.json",
+      "expect": "invalid",
+      "code": "duplicate-entry",
+      "jsonSchemaRefuses": false,
+      "note": "Two interfaces with one name."
+    },
+    {
+      "file": "invalid/unit-duplicate-id.json",
+      "expect": "invalid",
+      "code": "duplicate-entry",
+      "jsonSchemaRefuses": false,
+      "note": "Two units with one id and scope."
+    },
+    {
+      "file": "invalid/unit-state-not-lowercase.json",
+      "expect": "invalid",
+      "code": "bad-pattern",
+      "jsonSchemaRefuses": true,
+      "note": "A unit state outside [a-z-]."
+    },
+    {
+      "file": "invalid/peer-name-null.json",
+      "expect": "invalid",
+      "code": "wrong-type",
+      "jsonSchemaRefuses": true,
+      "note": "A peer whose name is null."
+    },
+    {
+      "file": "invalid/not-json.json",
+      "expect": "invalid",
+      "code": "not-json",
+      "jsonSchemaRefuses": true,
+      "note": "Text that does not parse."
+    },
+    {
+      "file": "invalid/not-an-object.json",
+      "expect": "invalid",
+      "code": "not-an-object",
+      "jsonSchemaRefuses": true,
+      "note": "A JSON array instead of the document."
+    },
+    {
+      "file": "invalid/session-count-decimal-below-listed.json",
+      "expect": "invalid",
+      "code": "count-below-listed",
+      "jsonSchemaRefuses": false,
+      "note": "sessionCount written as 0.0 with sessions listed: the consistency rules read counters by value."
+    },
+    {
+      "file": "invalid/duplicate-key.json",
+      "expect": "invalid",
+      "code": "duplicate-key",
+      "jsonSchemaRefuses": false,
+      "note": "The same object key twice (a parser that keeps the last value would accept it)."
+    },
+    {
+      "file": "invalid/not-a-number-constant.json",
+      "expect": "invalid",
+      "code": "not-json",
+      "jsonSchemaRefuses": true,
+      "note": "NaN as a counter."
+    },
+    {
+      "file": "invalid/body-65537-bytes.json",
+      "expect": "invalid",
+      "code": "body-too-large",
+      "jsonSchemaRefuses": false,
+      "note": "A valid document padded with white space to 65537 bytes: refused on size before anything is parsed."
+    }
+  ]
+}

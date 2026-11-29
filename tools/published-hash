@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# The digest of the published format: the schema and the fixtures.
+#
+#   tools/published-hash           print the digest
+#   tools/published-hash --check   compare with fixtures/v1/RECORDED_HASH; exit 1 on a difference
+#   tools/published-hash --write   record the digest in fixtures/v1/RECORDED_HASH
+#
+# Definition (a receiver can compute it in any language): take every file under `schema/` and
+# `fixtures/v1/` except `fixtures/v1/RECORDED_HASH`; sort the paths bytewise; list them as
+# `<sha256 hex>  <path>` lines (the `sha256sum` format, paths relative to the repository root,
+# one line feed after each line); the digest is the SHA-256 of that listing.
+set -euo pipefail
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+# A path with white space or a backslash would be listed differently by sha256sum and by a receiver's code: refuse it.
+if find schema fixtures/v1 -print0 | grep -zq '[[:space:]\\]'; then
+  echo "a published path contains white space or a backslash" >&2
+  exit 1
+fi
+digest=$(LC_ALL=C find schema fixtures/v1 -type f ! -path fixtures/v1/RECORDED_HASH -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+case "${1:-}" in
+  --write) printf '%s\n' "$digest" > fixtures/v1/RECORDED_HASH ;;
+  --check)
+    recorded=$(cat fixtures/v1/RECORDED_HASH)
+    if [ "$digest" != "$recorded" ]; then
+      echo "published schema and fixtures differ from the recorded hash" >&2
+      echo "recorded: $recorded" >&2
+      echo "computed: $digest" >&2
+      exit 1
+    fi ;;
+  "") printf '%s\n' "$digest" ;;
+  *) echo "usage: published-hash [--check|--write]" >&2; exit 2 ;;
+esac

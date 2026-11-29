@@ -1,0 +1,704 @@
+{
+  "schema": "socle.fleet-status/v1",
+  "host": "machine-1",
+  "collectedAt": "2030-01-02T03:04:05Z",
+  "wireguard": {
+    "status": "ok",
+    "interfaces": [
+      {
+        "name": "wg-a",
+        "peers": [
+          {
+            "name": "peer-1",
+            "lastHandshakeAgeS": 37,
+            "keepalive": true,
+            "rxBytes": 7301,
+            "txBytes": 51
+          },
+          {
+            "name": "peer-2",
+            "lastHandshakeAgeS": 913,
+            "keepalive": false,
+            "rxBytes": 128,
+            "txBytes": 64
+          },
+          {
+            "name": "peer-3",
+            "lastHandshakeAgeS": null,
+            "keepalive": false,
+            "rxBytes": 0,
+            "txBytes": 0
+          },
+          {
+            "name": "unknown",
+            "lastHandshakeAgeS": 12,
+            "keepalive": false,
+            "rxBytes": 5,
+            "txBytes": 6
+          }
+        ]
+      },
+      {
+        "name": "wg-b",
+        "peers": []
+      }
+    ]
+  },
+  "services": {
+    "status": "ok",
+    "units": [
+      {
+        "id": "example-unit-0",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-1",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-2",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-3",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-4",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-5",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-6",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-7",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-8",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-9",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-10",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-11",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-12",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-13",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-14",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-15",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-16",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-17",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-18",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-19",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-20",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-21",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-22",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-23",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-24",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-25",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-26",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-27",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-28",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-29",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-30",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-31",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-32",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-33",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-34",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-35",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-36",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-37",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-38",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-39",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-40",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-41",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-42",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-43",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-44",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-45",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-46",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-47",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-48",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-49",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-50",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-51",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-52",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-53",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-54",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-55",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-56",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-57",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-58",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-59",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-60",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-61",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-62",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-63",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      },
+      {
+        "id": "example-unit-64",
+        "scope": "system",
+        "load": "loaded",
+        "active": "active",
+        "sub": "running",
+        "result": "success",
+        "sinceS": 8201
+      }
+    ]
+  },
+  "tern": {
+    "status": "ok",
+    "hosts": [
+      {
+        "id": "host-a",
+        "version": "1.2.3",
+        "sessionCount": 2,
+        "sessions": [
+          {
+            "name": "session-1",
+            "shown": true,
+            "tabs": 1
+          },
+          {
+            "name": "session-2 a_b",
+            "shown": false,
+            "tabs": 3
+          }
+        ],
+        "panes": 4,
+        "working": 1,
+        "clients": [
+          {
+            "kind": "remote",
+            "window": "first",
+            "via": "wg-tern",
+            "peer": {
+              "name": "peer-1",
+              "source": "inventory"
+            }
+          },
+          {
+            "kind": "window",
+            "window": "first",
+            "via": "local",
+            "peer": null
+          }
+        ]
+      },
+      {
+        "id": "host-b",
+        "version": "1.2.3",
+        "sessionCount": 1,
+        "sessions": [
+          {
+            "name": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "shown": true,
+            "tabs": 2
+          }
+        ],
+        "panes": 1,
+        "working": 0,
+        "clients": [
+          {
+            "kind": "remote",
+            "window": "second",
+            "via": "relay",
+            "peer": {
+              "name": "device-x",
+              "source": "claimed"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "errors": []
+}

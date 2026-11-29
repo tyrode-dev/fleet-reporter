@@ -1,0 +1,39 @@
+{
+  "schema": "socle.fleet-status/v1",
+  "host": "machine-1",
+  "collectedAt": "2030-01-02T03:04:05Z",
+  "wireguard": {
+    "status": "error",
+    "interfaces": []
+  },
+  "services": {
+    "status": "error",
+    "units": []
+  },
+  "tern": {
+    "status": "error",
+    "hosts": []
+  },
+  "errors": [
+    {
+      "section": "wireguard",
+      "stage": "collect",
+      "reason": "timeout"
+    },
+    {
+      "section": "services",
+      "stage": "collect",
+      "reason": "exit-failure"
+    },
+    {
+      "section": "tern.host-a",
+      "stage": "handoff",
+      "reason": "oversize"
+    },
+    {
+      "section": "tern.host-b",
+      "stage": "collect",
+      "reason": "no-output"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "socle.fleet-status/v1",
+  "host": "machine-2",
+  "collectedAt": "2030-12-31T23:59:59Z",
+  "wireguard": {
+    "status": "ok",
+    "interfaces": [{"name": "wg-a", "peers": [{"name": "peer-1", "lastHandshakeAgeS": 3.0, "keepalive": false, "rxBytes": 1.0, "txBytes": 1e3}]}]
+  },
+  "services": {
+    "status": "ok",
+    "units": []
+  },
+  "tern": {
+    "status": "ok",
+    "hosts": []
+  },
+  "errors": []
+}

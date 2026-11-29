@@ -1,0 +1,339 @@
+"""The sender: reads the fragments, assembles one snapshot, signs it, posts it.
+
+It holds the signing credential and the network, and no capability. The fragments are untrusted
+input. Every unsuccessful part of a run ends as one classified terminal event (stage and reason
+from the closed lists); the sender exits non-zero only when it could not deliver a snapshot.
+"""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import os
+import re
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from . import format as fmt
+from . import units
+from .children import run_child
+from .config import SenderConfig
+from .events import TerminalEvents
+from .fragments import STALE_AFTER_S, FragmentError, read_fragment
+from .signing import SignError, sign, signed_bytes
+
+SEND_TIMEOUT_S = 10
+COLLECTOR_REASONS = ("unavailable", "timeout")
+#: systemd's recorded `Result` of a collector unit -> the `collect` reason.
+RESULT_REASON = {"timeout": "timeout"}
+
+
+@dataclass
+class Section:
+    """What one fragment became: data (`ok` or `stale`), or the failure that replaces it."""
+
+    status: str
+    data: dict[str, Any] | None = None
+    failure: tuple[str, str] | None = None
+
+
+def wireguard_unit() -> str:
+    return "fleet-status-wireguard.service"
+
+
+def tern_unit(host_id: str) -> str:
+    return f"fleet-status-tern-{host_id}.service"
+
+
+def _failure(stage: str, reason: str) -> Section:
+    return Section("error", None, (stage, reason))
+
+
+def load_section(
+    kind: str,
+    cfg: SenderConfig,
+    directory_fd: int | None,
+    file_name: str,
+    unit_props: dict[str, str] | None,
+    now: float,
+    host_id: str | None = None,
+) -> Section:
+    """One fragment, from the unit's recorded result and the file, to a section or its classified failure."""
+    if unit_props is not None:
+        result = unit_props.get("Result", "success")
+        if result != "success":
+            return _failure("collect", RESULT_REASON.get(result, "exit-failure"))
+    try:
+        if directory_fd is None:
+            raise FragmentError("collect", "no-output")
+        fragment = read_fragment(directory_fd, file_name)
+        try:
+            data = fmt.parse_json(fragment.raw)
+        except fmt.Violations:
+            raise FragmentError("handoff", "invalid") from None
+        if isinstance(data, dict) and set(data) == {"error"}:
+            if data["error"] not in COLLECTOR_REASONS:
+                raise FragmentError("handoff", "invalid")
+            raise FragmentError("collect", data["error"])
+        _check_fragment(kind, cfg, data, host_id)
+    except FragmentError as exc:
+        return _failure(exc.stage, exc.reason)
+    stale = now - fragment.mtime > STALE_AFTER_S
+    return Section("stale" if stale else "ok", data)
+
+
+def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None = None) -> None:
+    if fmt.check_fragment_data(kind, data):
+        raise FragmentError("handoff", "invalid")
+    allowed = cfg.inventory_names | {"unknown"}
+    if kind == "wireguard":
+        declared_interfaces = set(cfg.wireguard_interfaces)
+        names = [i["name"] for i in data["interfaces"]]
+        names += [p["name"] for i in data["interfaces"] for p in i["peers"]]
+        if any(_address_shaped(name) for name in names):
+            raise FragmentError("handoff", "invalid")
+        if any(i["name"] not in declared_interfaces for i in data["interfaces"]):
+            raise FragmentError("handoff", "invalid")
+        for interface in data["interfaces"]:
+            if any(peer["name"] not in allowed for peer in interface["peers"]):
+                raise FragmentError("handoff", "unknown-peer-name")
+        return
+    if cfg.session_names == "counts-only" and "sessions" in data:
+        raise FragmentError("handoff", "invalid")
+    if "units" in data:
+        # Only the declared carrier may report user units, and exactly the declared ones.
+        declared = [units.unit_id(n) for n in cfg.user_units]
+        if host_id != cfg.user_unit_carrier or [u["id"] for u in data["units"]] != declared:
+            raise FragmentError("handoff", "invalid")
+    elif cfg.user_units and host_id == cfg.user_unit_carrier:
+        # A carrier that answered must carry the units it is declared to read (its failure is `unknown` rows, sent
+        # as such by the collector, never an omission).
+        raise FragmentError("handoff", "invalid")
+    if any(_address_shaped(label) for label in _labels(data)):
+        raise FragmentError("handoff", "invalid")
+    for client in data["clients"]:
+        if client["via"] == "fleet":
+            raise FragmentError("handoff", "invalid")  # reserved for later: this reporter never emits it
+        peer = client["peer"]
+        if peer is None:
+            continue
+        if peer["source"] == "claimed":
+            if cfg.session_names == "counts-only":
+                raise FragmentError("handoff", "invalid")
+        elif peer["name"] not in allowed:
+            raise FragmentError("handoff", "unknown-peer-name")
+
+
+_ADDRESS_CHARS = re.compile(r"[^0-9A-Fa-f:.]+")
+
+
+def _address_shaped(text: str) -> bool:
+    """The sender's own test for an address inside a label (it does not rely on the collector's).
+
+    Every stretch of characters an address can contain is tried, longest piece first, at every position.
+    """
+    for run in _ADDRESS_CHARS.split(text):
+        for size in range(len(run), 1, -1):
+            for start in range(len(run) - size + 1):
+                try:
+                    ipaddress.ip_address(run[start : start + size])
+                except ValueError:
+                    continue
+                return True
+    return False
+
+
+def _labels(host: dict[str, Any]) -> list[str]:
+    """Every free-text value of a Tern host's fragment."""
+    labels = [host["version"]]
+    labels += [s["name"] for s in host.get("sessions", [])]
+    for client in host["clients"]:
+        labels.append(client["window"])
+        if client["peer"] is not None:
+            labels.append(client["peer"]["name"])
+    return labels
+
+
+def _timestamp(now: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+
+async def assemble(
+    cfg: SenderConfig, now: float, mono: float | None = None
+) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
+    """The snapshot and the failures of this tick as `(stage, reason, section)`."""
+    collectors = [wireguard_unit(), *(tern_unit(h) for h in cfg.tern_hosts)]
+    system_units = list(cfg.system_units)
+    show_failure: str | None = None
+    props: dict[str, dict[str, str]] = {}
+    try:
+        props = await units.show(cfg.systemctl, [*collectors, *system_units], user=False)
+    except units.ShowError as exc:
+        show_failure = exc.reason
+
+    try:
+        directory_fd: int | None = os.open(cfg.fragment_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        directory_fd = None
+    try:
+        wg = load_section("wireguard", cfg, directory_fd, "wireguard.json", props.get(wireguard_unit()), now)
+        hosts = {
+            h: load_section("tern", cfg, directory_fd, f"tern-{h}.json", props.get(tern_unit(h)), now, h)
+            for h in cfg.tern_hosts
+        }
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+    failures: list[tuple[str, str, str]] = []
+    doc: dict[str, Any] = {
+        "schema": fmt.SCHEMA,
+        "host": cfg.host,
+        "collectedAt": _timestamp(now),
+    }
+    doc["wireguard"] = {"status": wg.status, "interfaces": wg.data["interfaces"] if wg.data else []}
+    if wg.failure:
+        failures.append((*wg.failure, "wireguard"))
+
+    if show_failure is None:
+        entries = [units.entry(n, props[n], "system", mono) for n in system_units]
+        services_status = "ok"
+        if cfg.user_units:
+            # The declared user units are always listed: read by the carrier, or `unknown` when it could not.
+            carrier = hosts.get(cfg.user_unit_carrier or "")
+            if carrier is not None and carrier.data and "units" in carrier.data:
+                entries += carrier.data["units"]
+                if carrier.status == "stale":
+                    services_status = "stale"
+            else:
+                entries += [units.unknown_entry(n, "user") for n in cfg.user_units]
+        doc["services"] = {"status": services_status, "units": entries}
+    else:
+        doc["services"] = {"status": "error", "units": []}
+        failures.append(("collect", show_failure, "services"))
+
+    tern_hosts: list[dict[str, Any]] = []
+    for host_id in cfg.tern_hosts:
+        section = hosts[host_id]
+        if section.data:
+            tern_hosts.append({"id": host_id, **{k: v for k, v in section.data.items() if k != "units"}})
+        if section.failure:
+            failures.append((*section.failure, f"tern.{host_id}"))
+    statuses = {s.status for s in hosts.values()}
+    doc["tern"] = {
+        "status": "error" if "error" in statuses else "stale" if "stale" in statuses else "ok",
+        "hosts": tern_hosts,
+    }
+    doc["errors"] = [{"section": section, "stage": stage, "reason": reason} for stage, reason, section in failures]
+    return doc, failures
+
+
+def classify_send(outcome: str, returncode: int | None, stdout: bytes) -> str | None:
+    """The `send` reason of a curl run, or None when the answer was a 2xx."""
+    if outcome == "timeout" or (outcome == "exit-failure" and returncode == 28):
+        return "timeout"
+    if outcome != "ok":
+        return "network"
+    text = stdout.decode("ascii", "replace").strip()
+    if len(text) != 3 or not text.isdigit():
+        return "network"
+    code = int(text)
+    if 200 <= code < 300:
+        return None
+    return "redirect" if 300 <= code < 400 else "rejected"
+
+
+async def post(cfg: SenderConfig, body: bytes, timestamp: int, signature: bytes) -> str | None:
+    """POST the snapshot. Returns the `send` reason of a failure, None on success."""
+    fd, path = tempfile.mkstemp(prefix="body-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(body)
+        argv = [
+            cfg.curl,
+            "-q",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            str(SEND_TIMEOUT_S),
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--request",
+            "POST",
+            "--header",
+            "content-type: application/json",
+            "--header",
+            f"x-socle-key: {cfg.key_id}",
+            "--header",
+            f"x-socle-timestamp: {timestamp}",
+            "--header",
+            f"x-socle-signature: {base64.b64encode(signature).decode('ascii')}",
+            "--data-binary",
+            f"@{path}",
+            cfg.endpoint,
+        ]
+        result = await run_child(argv, timeout_s=SEND_TIMEOUT_S + 5, max_bytes=64)
+    finally:
+        os.unlink(path)
+    return classify_send(result.outcome, result.returncode, result.stdout)
+
+
+async def run_once(
+    cfg: SenderConfig,
+    write: Callable[[str], None],
+    *,
+    now: Callable[[], float] = time.time,
+    mono: float | None = None,
+) -> int:
+    """One tick. Returns the exit status: 0 when a snapshot was accepted, 1 otherwise."""
+    events = TerminalEvents(write)
+    try:
+        return await _tick(cfg, events, now, mono)
+    except Exception:  # a defect of the sender itself: one classified event, nothing of the exception
+        events.emit("handoff", "invalid", "sender")
+        return 1
+
+
+async def _tick(cfg: SenderConfig, events: TerminalEvents, now: Callable[[], float], mono: float | None) -> int:
+    moment = now()
+    doc, failures = await assemble(cfg, moment, mono)
+    for stage, reason, section in failures:
+        events.emit(stage, reason, section)
+
+    body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    if len(body) > fmt.MAX_BODY_BYTES:
+        events.emit("handoff", "oversize", "sender")
+        return 1
+    if fmt.check_document(doc):
+        events.emit("handoff", "invalid", "sender")
+        return 1
+
+    timestamp = int(moment)
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    try:
+        if not credentials:
+            raise SignError("key-missing")
+        signature = await sign(
+            cfg.openssl,
+            os.path.join(credentials, cfg.credential),
+            signed_bytes(cfg.endpoint, cfg.key_id, timestamp, body),
+        )
+    except SignError as exc:
+        events.emit("sign", exc.reason, "sender")
+        return 1
+
+    reason = await post(cfg, body, timestamp, signature)
+    if reason is not None:
+        events.emit("send", reason, "sender")
+        return 1
+    return 0

@@ -1,0 +1,530 @@
+"""The collectors against stand-in `wg` and `tern` programs, and the whole path to the posted body."""
+
+import asyncio
+import base64
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+import harness
+import support
+from fleet_reporter import collectors, format as fmt
+from fleet_reporter.config import TernConfig, WireguardConfig
+
+NOW = 1_893_553_445.0
+
+
+def key(n: int) -> str:
+    """A synthetic 32-byte key in base64, built at run time."""
+    return base64.b64encode(bytes([n]) * 32).decode()
+
+
+PRIVATE = key(200)  # the interface's private key as `wg show dump` prints it
+PEER_KEYS = {"peer-1": key(1), "peer-2": key(2), "stranger": key(3)}
+ENDPOINT = "203.0.113.7:51820"
+ALLOWED = "192.0.2.9/32"
+OVERLAY = {"192.0.2.10": "peer-1", "192.0.2.11": "peer-2"}
+HOME = "/" + "home" + "/someone/project"  # a path the collectors must never emit
+
+WG_SCRIPT = """#!{python}
+import sys
+mode = {mode!r}
+if mode == "fail":
+    sys.exit(1)
+if mode == "hang":
+    import time; time.sleep(60)
+if mode == "garbage":
+    print("one\\ttwo"); print("a\\tb"); sys.exit(0)
+if mode == "empty":
+    sys.exit(0)
+if mode == "one-fails":
+    if sys.argv[2] == "wg-a":
+        sys.exit(1)
+    import pathlib, time
+    time.sleep(0.6)
+    pathlib.Path(sys.argv[0] + ".finished").write_text("x")
+if mode == "emptycols":
+    print("\\t".join(["", "", "", ""]))
+elif mode != "noheader":
+    print("\\t".join([{private!r}, {public!r}, "51820", "off"]))
+for key, hs, rx, tx, ka in {peers!r}:
+    print("\\t".join([key, "(none)", {endpoint!r}, {allowed!r}, str(hs), str(rx), str(tx), ka]))
+"""
+
+INSPECT = {
+    "sessions": [
+        {
+            "name": "Sketch \u00e9 pad",
+            "shown": True,
+            "tabs": [{"title": "SECRET-TITLE"}, {"title": "SECRET-TITLE-2"}],
+            "cwd": HOME,
+        },
+        {"name": "scratch-1", "shown": False, "tabs": []},
+    ],
+    "panes": [{"working": True, "command": "SECRET-COMMAND", "cwd": HOME}, {"working": False}, {"working": True}],
+    "clients": [
+        {"kind": "remote", "window": "", "identity": {"hops": [{"method": "tcp", "from": "192.0.2.10"}]}},
+        {
+            "kind": "remote",
+            "window": "second",
+            "identity": {"hops": [{"method": "relay", "from": "relay", "principal": "tern@phone-x"}]},
+        },
+        {"kind": "window", "window": "", "identity": {"hops": [{"method": "local"}]}},
+        {"kind": "remote", "window": "", "identity": {"hops": [{"method": "tcp", "from": "198.51.100.77"}]}},
+        {"kind": "cli", "window": "", "identity": {"hops": [{"method": "local"}]}},
+    ],
+}
+TERN_SCRIPT = """#!{python}
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("tern 4.5.6"); sys.exit(0)
+mode = {mode!r}
+if mode == "fail":
+    sys.exit(2)
+if mode == "hang":
+    import time; time.sleep(60)
+if mode == "garbage":
+    print("[1]"); sys.exit(0)
+print(json.dumps({inspect!r}))
+"""
+
+
+def script(path: Path, text: str) -> str:
+    path.write_text(text)
+    path.chmod(0o755)
+    return str(path)
+
+
+def wg_binary(d: Path, mode: str = "ok", peers=None) -> str:
+    peers = (
+        peers
+        if peers is not None
+        else [
+            (PEER_KEYS["peer-1"], int(NOW) - 41, 9137, 622, "25"),
+            (PEER_KEYS["peer-2"], 0, 0, 0, "off"),
+            (PEER_KEYS["stranger"], int(NOW) - 5, 1, 2, "off"),
+        ]
+    )
+    return script(
+        d / "wg",
+        WG_SCRIPT.format(
+            python=sys.executable,
+            mode=mode,
+            private=PRIVATE,
+            public=key(201),
+            peers=peers,
+            endpoint=ENDPOINT,
+            allowed=ALLOWED,
+        ),
+    )
+
+
+def tern_binary(d: Path, mode: str = "ok") -> str:
+    return script(d / "tern", TERN_SCRIPT.format(python=sys.executable, mode=mode, inspect=INSPECT))
+
+
+def wg_config(d: Path, wg: str) -> WireguardConfig:
+    table = {
+        "wg-a": {
+            PEER_KEYS["peer-1"]: {"name": "peer-1", "alwaysOn": True},
+            PEER_KEYS["peer-2"]: {"name": "peer-2", "alwaysOn": False},
+        },
+        "wg-b": {},
+    }
+    return WireguardConfig.load(str(support.write_json(d / "wg.json", {"wg": wg, "interfaces": table})))
+
+
+def tern_config(d: Path, binary: str, names: str, user_units=(), systemctl="/nonexistent") -> TernConfig:
+    data = {
+        "binary": binary,
+        "sessionNames": names,
+        "overlay": OVERLAY,
+        "userUnits": list(user_units),
+        "systemctl": systemctl,
+    }
+    return TernConfig.load(str(support.write_json(d / "tern.json", data)))
+
+
+class Wireguard(unittest.TestCase):
+    def collect(self, mode="ok", **kw):
+        with support.tmpdir() as d:
+            cfg = wg_config(Path(d), wg_binary(Path(d), mode, **kw))
+            return asyncio.run(collectors.wireguard(cfg, NOW))
+
+    def test_names_ages_counters_and_the_declared_keepalive(self):
+        out = self.collect()
+        self.assertEqual([i["name"] for i in out["interfaces"]], ["wg-a", "wg-b"])
+        self.assertEqual(
+            out["interfaces"][0]["peers"],
+            [
+                {"name": "peer-1", "lastHandshakeAgeS": 41, "keepalive": True, "rxBytes": 9137, "txBytes": 622},
+                {"name": "peer-2", "lastHandshakeAgeS": None, "keepalive": False, "rxBytes": 0, "txBytes": 0},
+                {"name": "unknown", "lastHandshakeAgeS": 5, "keepalive": False, "rxBytes": 1, "txBytes": 2},
+            ],
+        )
+        self.assertEqual(fmt.check_fragment_data("wireguard", out), [])
+
+    def test_no_key_endpoint_or_address_is_in_the_fragment(self):
+        text = json.dumps(self.collect())
+        for secret in (PRIVATE, *PEER_KEYS.values(), ENDPOINT, ALLOWED, "203.0.113", "192.0.2"):
+            self.assertNotIn(secret, text)
+
+    def test_the_interface_line_is_not_even_parsed(self):
+        # The private key is on the interface line; a line there that is not a peer must not matter.
+        self.assertEqual(self.collect(peers=[])["interfaces"][0]["peers"], [])
+
+    def test_empty_output_and_a_missing_interface_header_are_not_a_healthy_interface(self):
+        for mode in ("empty", "noheader", "emptycols"):
+            with self.subTest(mode), support.tmpdir() as d:
+                cfg = wg_config(Path(d), wg_binary(Path(d), mode))
+                with self.assertRaises(collectors.Unavailable):
+                    asyncio.run(collectors.wireguard(cfg, NOW))
+
+    def test_one_interface_failing_does_not_cancel_the_others_mid_settlement(self):
+        unhandled = []
+
+        async def go(cfg):
+            asyncio.get_running_loop().set_exception_handler(lambda loop, context: unhandled.append(context))
+            try:
+                await collectors.wireguard(cfg, NOW)
+            except collectors.Unavailable as exc:
+                return exc.reason
+
+        with support.tmpdir() as d:
+            wg = wg_binary(Path(d), "one-fails")
+            self.assertEqual(asyncio.run(go(wg_config(Path(d), wg))), "unavailable")
+            self.assertTrue(Path(wg + ".finished").exists(), "the slow interface read was cancelled, not joined")
+        self.assertEqual(unhandled, [])
+
+    def test_failures_are_classified_by_the_collector(self):
+        for mode, reason in (("fail", "unavailable"), ("garbage", "unavailable")):
+            with self.subTest(mode), support.tmpdir() as d:
+                cfg = wg_config(Path(d), wg_binary(Path(d), mode))
+                with self.assertRaises(collectors.Unavailable) as caught:
+                    asyncio.run(collectors.wireguard(cfg, NOW))
+                self.assertEqual(caught.exception.reason, reason)
+
+    def test_a_hung_wg_is_a_timeout(self):
+        old = collectors.CHILD_TIMEOUT_S
+        collectors.CHILD_TIMEOUT_S = 0.4
+        try:
+            with support.tmpdir() as d, self.assertRaises(collectors.Unavailable) as caught:
+                asyncio.run(collectors.wireguard(wg_config(Path(d), wg_binary(Path(d), "hang")), NOW))
+        finally:
+            collectors.CHILD_TIMEOUT_S = old
+        self.assertEqual(caught.exception.reason, "timeout")
+
+    def test_the_program_prints_a_fragment_or_an_error_marker_and_never_a_trace(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            for mode, expected in (("ok", None), ("fail", {"error": "unavailable"})):
+                cfg = d / "wg.json"
+                wg = wg_binary(d, mode)
+                support.write_json(cfg, {"wg": wg, "interfaces": {"wg-a": {}}})
+                run = subprocess.run(
+                    [sys.executable, str(support.ROOT / "src" / "main.py"), "collect-wireguard", str(cfg)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual((run.returncode, run.stderr), (0, ""))
+                if expected:
+                    self.assertEqual(json.loads(run.stdout), expected)
+                else:
+                    self.assertEqual(fmt.check_fragment_data("wireguard", json.loads(run.stdout)), [])
+
+    def test_an_unreadable_configuration_exits_non_zero_with_no_output(self):
+        run = subprocess.run(
+            [sys.executable, str(support.ROOT / "src" / "main.py"), "collect-wireguard", "/nonexistent.json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (1, "", ""))
+
+
+class Tern(unittest.TestCase):
+    def collect(self, names, mode="ok", **kw):
+        with support.tmpdir() as d:
+            d = Path(d)
+            return asyncio.run(collectors.tern(tern_config(d, tern_binary(d, mode), names, **kw)))
+
+    def test_names_mode_carries_session_names_and_the_claimed_label(self):
+        out = self.collect("names")
+        self.assertEqual(
+            out["sessions"],
+            [{"name": "Sketch _ pad", "shown": True, "tabs": 2}, {"name": "scratch-1", "shown": False, "tabs": 0}],
+        )
+        self.assertEqual(
+            out["clients"],
+            [
+                {
+                    "kind": "remote",
+                    "window": "first",
+                    "via": "wg-tern",
+                    "peer": {"name": "peer-1", "source": "inventory"},
+                },
+                {
+                    "kind": "remote",
+                    "window": "second",
+                    "via": "relay",
+                    "peer": {"name": "phone-x", "source": "claimed"},
+                },
+                {"kind": "window", "window": "first", "via": "local", "peer": None},
+                {"kind": "remote", "window": "first", "via": "direct", "peer": None},
+            ],
+        )
+        self.assertEqual((out["sessionCount"], out["panes"], out["working"], out["version"]), (2, 3, 2, "4.5.6"))
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+
+    def test_counts_only_mode_has_no_session_name_and_no_claimed_label(self):
+        out = self.collect("counts-only")
+        self.assertNotIn("sessions", out)
+        self.assertEqual(out["sessionCount"], 2)
+        text = json.dumps(out)
+        for forbidden in ("Sketch", "scratch-1", "phone-x"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(
+            [c["peer"] for c in out["clients"]], [{"name": "peer-1", "source": "inventory"}, None, None, None]
+        )
+
+    def test_nothing_else_of_the_daemon_answer_is_carried(self):
+        for names in ("names", "counts-only"):
+            text = json.dumps(self.collect(names))
+            for leak in (
+                "SECRET-TITLE",
+                "SECRET-COMMAND",
+                HOME,
+                "198.51.100",
+                "192.0.2",
+                "identity",
+                "hops",
+                "principal",
+                "tern@",
+            ):
+                self.assertNotIn(leak, text, names)
+
+    def test_failures(self):
+        for mode in ("fail", "garbage"):
+            with self.subTest(mode), self.assertRaises(collectors.Unavailable):
+                self.collect("names", mode)
+
+    def test_a_hung_daemon_is_a_timeout(self):
+        old = collectors.CHILD_TIMEOUT_S
+        collectors.CHILD_TIMEOUT_S = 0.4
+        try:
+            with self.assertRaises(collectors.Unavailable) as caught:
+                self.collect("names", "hang")
+        finally:
+            collectors.CHILD_TIMEOUT_S = old
+        self.assertEqual(caught.exception.reason, "timeout")
+
+    def test_limits_are_applied_by_truncating(self):
+        big = dict(
+            INSPECT,
+            sessions=[{"name": f"s{i}", "shown": False, "tabs": []} for i in range(40)],
+            clients=INSPECT["clients"] * 10,
+        )
+        with support.tmpdir() as d:
+            d = Path(d)
+            binary = script(d / "tern", TERN_SCRIPT.format(python=sys.executable, mode="ok", inspect=big))
+            out = asyncio.run(collectors.tern(tern_config(d, binary, "names")))
+        self.assertEqual((out["sessionCount"], len(out["sessions"]), len(out["clients"])), (40, 32, 32))
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+
+    def test_user_units_are_read_by_the_collector_of_the_user(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            systemctl = d / "systemctl"
+            systemctl.write_text(harness.FAKE_SYSTEMCTL.format(python=sys.executable))
+            systemctl.chmod(0o755)
+            (d / "systemctl.json").write_text(
+                json.dumps(
+                    {
+                        "units": {
+                            "example-user.service": {
+                                "load": "loaded",
+                                "active": "active",
+                                "sub": "running",
+                                "entered": 5_000_000,
+                            }
+                        }
+                    }
+                )
+            )
+            out = asyncio.run(
+                collectors.tern(tern_config(d, tern_binary(d), "names", ["example-user.service"], str(systemctl)))
+            )
+        (unit,) = out["units"]
+        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-user", "user", "active"))
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+
+    def test_unreadable_user_units_leave_the_host_answer_standing_and_are_listed_as_unknown(self):
+        out = self.collect("names", user_units=["example-user.service"], systemctl="/nonexistent")
+        (unit,) = out["units"]
+        self.assertEqual(
+            (unit["id"], unit["scope"], unit["load"], unit["active"], unit["sub"], unit["result"], unit["sinceS"]),
+            ("example-user", "user", "unknown", "unknown", "unknown", "unknown", None),
+        )
+        self.assertEqual(out["sessionCount"], 2)
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+
+    def hostile(self, mutate, names="names", version="tern 4.5.6"):
+        inspect = json.loads(json.dumps(INSPECT))
+        mutate(inspect)
+        with support.tmpdir() as d:
+            d = Path(d)
+            binary = script(
+                d / "tern",
+                TERN_SCRIPT.format(python=sys.executable, mode="ok", inspect=inspect).replace("tern 4.5.6", version),
+            )
+            return asyncio.run(collectors.tern(tern_config(d, binary, names)))
+
+    def test_hostile_values_in_the_selected_fields_never_reach_the_fragment(self):
+        dotted = "192.0.2.5"
+        v6 = "2001:db8::5"
+
+        def window(i):
+            i["clients"][0]["window"] = dotted
+            i["clients"][1]["window"] = {"inner": dotted}
+            i["clients"][2]["window"] = ["x"]
+
+        def sessions(i):
+            i["sessions"][0]["name"] = dotted
+            i["sessions"][1]["name"] = {"inner": v6}
+
+        def claimed(i):
+            i["clients"][1]["identity"]["hops"][0]["principal"] = "tern@" + dotted
+
+        def punctuation(i):
+            i["sessions"][0]["name"] = "see " + v6 + "."
+            i["sessions"][1]["name"] = "(" + dotted + ")"
+            i["clients"][0]["window"] = dotted + ","
+            i["clients"][1]["identity"]["hops"][0]["principal"] = "tern@" + v6 + ";"
+
+        for mutate in (window, sessions, claimed, punctuation):
+            with self.subTest(mutate.__name__):
+                out = self.hostile(mutate)
+                text = json.dumps(out)
+                for leak in ("192.0.2", "2001:db8", "inner"):
+                    self.assertNotIn(leak, text)
+                self.assertEqual(fmt.check_fragment_data("tern", out), [])
+        self.assertEqual(
+            [c["window"] for c in self.hostile(window)["clients"]], ["other", "other", "other", "first"][:4]
+        )
+        self.assertEqual([s["name"] for s in self.hostile(sessions)["sessions"]], ["_", "_"])
+        self.assertEqual(self.hostile(claimed)["clients"][1]["peer"], {"name": "_", "source": "claimed"})
+
+    def test_a_version_that_is_an_address_is_replaced(self):
+        self.assertEqual(self.hostile(lambda i: None, version="tern " + "192.0.2.3")["version"], "unknown")
+        self.assertEqual(self.hostile(lambda i: None, version="tern a/b")["version"], "unknown")
+
+    def test_a_field_of_the_wrong_type_is_an_unavailable_daemon_not_a_stringified_value(self):
+        def tabs(i):
+            i["sessions"][0]["tabs"] = "not-a-list"
+
+        with self.assertRaises(collectors.Unavailable):
+            self.hostile(tabs)
+
+
+class WholePath(unittest.TestCase):
+    """Collectors, fragments, sender, stub site: the posted body and what it may contain."""
+
+    def run_path(self, names: str):
+        tmp = support.tmpdir()
+        d = Path(tmp.name)
+        (d / "machine").mkdir()
+        m = harness.Machine(d / "machine", session_names=names)
+        m.inventory = ["peer-1", "peer-2"]
+        m.now = NOW
+        m.set_systemctl({})
+        wg = wg_binary(d)
+        tern = tern_binary(d)
+        support.write_json(
+            d / "wg.json",
+            {
+                "wg": wg,
+                "interfaces": {
+                    "wg-a": {
+                        PEER_KEYS["peer-1"]: {"name": "peer-1", "alwaysOn": True},
+                        PEER_KEYS["peer-2"]: {"name": "peer-2", "alwaysOn": False},
+                    }
+                },
+            },
+        )
+        support.write_json(
+            d / "tern.json",
+            {"binary": tern, "sessionNames": names, "overlay": OVERLAY, "userUnits": [], "systemctl": "/nonexistent"},
+        )
+        main = str(support.ROOT / "src" / "main.py")
+        for role, name in (
+            ("collect-wireguard", "wireguard.json"),
+            ("collect-tern", "tern-host-a.json"),
+            ("collect-tern", "tern-host-b.json"),
+        ):
+            conf = d / ("wg.json" if role == "collect-wireguard" else "tern.json")
+            out = subprocess.run([sys.executable, main, role, str(conf)], capture_output=True, check=True).stdout
+            m.fragment(name, out)
+        with support.Stub() as stub:
+            code, lines = m.run(stub)
+            assert code == 0 and lines == [], (code, lines)
+            body = stub.requests[0]["body"]
+        tmp.cleanup()
+        return body
+
+    def test_counts_only_carries_no_session_name(self):
+        body = self.run_path("counts-only")
+        self.assertEqual(fmt.validate_body(body), [])
+        text = body.decode()
+        for name in ("Sketch", "scratch-1", "phone-x", "pad"):
+            self.assertNotIn(name, text)
+        self.assertIn('"sessionCount":2', text)
+
+    def test_names_carries_names_and_labels_and_nothing_else(self):
+        body = self.run_path("names")
+        self.assertEqual(fmt.validate_body(body), [])
+        doc = json.loads(body)
+        self.assertEqual(
+            sorted(s["name"] for h in doc["tern"]["hosts"] for s in h["sessions"]),
+            sorted(["Sketch _ pad", "scratch-1"] * 2),
+        )
+        claimed = [
+            c["peer"]["name"]
+            for h in doc["tern"]["hosts"]
+            for c in h["clients"]
+            if c["peer"] and c["peer"]["source"] == "claimed"
+        ]
+        self.assertEqual(claimed, ["phone-x", "phone-x"])
+        text = body.decode()
+        for leak in (
+            "SECRET",
+            HOME,
+            PRIVATE,
+            *PEER_KEYS.values(),
+            ENDPOINT,
+            ALLOWED,
+            "192.0.2",
+            "198.51.100",
+            "203.0.113",
+        ):
+            self.assertNotIn(leak, text)
+        # Every free-text value in the Tern section is one of the declared kinds of name.
+        allowed = {"Sketch _ pad", "scratch-1", "phone-x", "peer-1", "4.5.6", "first", "second", "host-a", "host-b"}
+        strings = set()
+
+        def walk(node, key=None):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    walk(v, k)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v, key)
+            elif isinstance(node, str) and key in ("name", "version", "window", "id"):
+                strings.add(node)
+
+        walk(doc["tern"])
+        self.assertLessEqual(strings, allowed)
+
+
+if __name__ == "__main__":
+    unittest.main()
