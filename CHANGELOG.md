@@ -1,6 +1,6 @@
 # Changelog
 
-The snapshot format is versioned (`socle.fleet-status/v1`). A change that a receiver could notice changes the version and is described here with the action for the receiver. Revisions of the format are tagged `format-vN` (the current one is `format-v1-rev2`; the tag `format-v1` was withdrawn and must not be used); the receiving site pins one tag.
+The snapshot format is versioned (`socle.fleet-status/v1`). A change that a receiver could notice changes the version and is described here with the action for the receiver. Revisions of the format are tagged `format-vN` (the current one is `format-v1-rev3`; `format-v1` was withdrawn and must not be used, and `format-v1-rev2` stays as published); the receiving site pins one tag.
 
 ## Unreleased
 
@@ -13,6 +13,14 @@ The module, the units, the sender and the checks: see `README.md`.
 - Values taken from a daemon's answer are reduced field by field: a window is a lower-case word or `other`, a version a version-shaped token or `unknown`, names must be strings, and a label that looks like an address is replaced by the collector and refused by the sender.
 - A fragment rewritten while it is read is refused; a WireGuard dump without an interface header is not a healthy interface with no peers; interface reads are joined before a collector answers.
 - The module refuses a collector account that is empty, numeric, root or has uid 0, and a signing key path that is not canonical, has string context, or sits in a directory the sender needs; the key's directory is made inaccessible to the sender, and an empty `SetCredential=` default lets a missing key be reported as `sign/key-missing`.
+
+## format-v1-rev3
+
+Revision of `format-v1-rev2`; `format-v1-rev2` is not moved or deleted. Receivers that pinned it refresh `schema/` (unchanged), `fixtures/` and the recorded digest.
+
+- **Counters are compared by value everywhere.** `sessionCount` written as `0.0` with sessions listed was accepted by the reference validator while a receiver that reads numbers as JavaScript does refused it; the rule now applies to every integral spelling (`invalid/session-count-decimal-below-listed.json`).
+- New refused fixtures: 65 units (`invalid/units-65.json`) and a label that is a number (`invalid/label-not-a-string.json`).
+- The README states the parsing rules a receiver must follow, including duplicate-aware parsing of the raw body.
 
 ## format-v1-rev2
 

@@ -382,6 +382,15 @@ def _peers_65(d):
     d["wireguard"]["interfaces"][0]["peers"] = [dict(d["wireguard"]["interfaces"][0]["peers"][0]) for _ in range(65)]
 
 
+def _units_65(d):
+    unit = d["services"]["units"][0]
+    d["services"]["units"] = [{**unit, "id": f"example-unit-{i}"} for i in range(65)]
+
+
+def _label_not_a_string(d):
+    d["tern"]["hosts"][0]["sessions"][0]["name"] = 5
+
+
 def _interfaces_9(d):
     d["wireguard"]["interfaces"] = [{"name": f"wg-{i}", "peers": []} for i in range(9)]
 
@@ -519,6 +528,8 @@ INVALID: list[tuple[str, Any, str, bool, str]] = [
     ("via-unknown", _via_unknown, "bad-value", True, "A route outside the closed list."),
     ("peer-source-unknown", _source_unknown, "bad-value", True, "A peer source outside inventory, claimed."),
     ("peers-65", _peers_65, "over-limit", True, "65 peers on one interface."),
+    ("units-65", _units_65, "over-limit", True, "65 units."),
+    ("label-not-a-string", _label_not_a_string, "wrong-type", True, "A label that is a number, not a string."),
     ("interfaces-9", _interfaces_9, "over-limit", True, "9 interfaces."),
     ("sessions-33", _sessions_33, "over-limit", True, "33 sessions on one host."),
     (
@@ -615,11 +626,19 @@ def raw_cases() -> list[tuple[str, str, str, bool, str]]:
     """Fixtures that are not a well-formed object: (stem, text, code, jsonSchemaRefuses, note)."""
     good = json.dumps(base_names(), indent=2) + "\n"
     duplicate = good.replace('"host": "machine-1",', '"host": "machine-1",\n  "host": "machine-2",', 1)
+    decimal_count = good.replace('"sessionCount": 2,', '"sessionCount": 0.0,', 1)
     padded = json.dumps(empty_zero(), indent=2) + "\n"
     padded += " " * (65537 - len(padded.encode()))
     return [
         ("not-json", "{ this is not json\n", "not-json", True, "Text that does not parse."),
         ("not-an-object", "[]\n", "not-an-object", True, "A JSON array instead of the document."),
+        (
+            "session-count-decimal-below-listed",
+            decimal_count,
+            "count-below-listed",
+            False,
+            "sessionCount written as 0.0 with sessions listed: the consistency rules read counters by value.",
+        ),
         (
             "duplicate-key",
             duplicate,

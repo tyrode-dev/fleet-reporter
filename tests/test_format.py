@@ -90,6 +90,52 @@ class Published(unittest.TestCase):
             self.assertIsNone(re.search(r"[A-Za-z0-9+/]{43}=", text), path.name)
 
 
+class Parsing(unittest.TestCase):
+    def test_huge_integers_and_a_parser_that_gives_up_are_not_json_not_a_crash(self):
+        self.assertEqual([v.code for v in fmt.validate_body(b'{"x": ' + b"9" * 5000 + b"}")], ["not-json"])
+        original = fmt.json.loads
+
+        def gives_up(*args, **kwargs):
+            raise RecursionError
+
+        fmt.json.loads = gives_up
+        try:
+            self.assertEqual([v.code for v in fmt.validate_body(b"[[[[]]]]")], ["not-json"])
+        finally:
+            fmt.json.loads = original
+
+    def test_deep_nesting_is_refused(self):
+        self.assertTrue(fmt.validate_body(b"[" * 30000 + b"]" * 30000))
+
+    def test_counters_are_read_by_value(self):
+        self.assertEqual(
+            [fmt._whole(v) for v in (3, 3.0, 3e0, 2.5, float("inf"), True, "3")], [3, 3, 3, None, None, None, None]
+        )
+
+    def test_a_decimal_session_count_is_compared_like_an_integer(self):
+        doc = json.loads((FIXTURES / "valid" / "full-names.json").read_text(encoding="utf-8"))
+        host = doc["tern"]["hosts"][0]
+        for count, ok in (
+            (len(host["sessions"]), True),
+            (float(len(host["sessions"])), True),
+            (0.0, False),
+            (1.0, False),
+        ):
+            host["sessionCount"] = count
+            codes = [v.code for v in fmt.check_document(doc)]
+            self.assertEqual(codes == [], ok, (count, codes))
+
+    def test_units_are_limited_to_64_and_a_label_must_be_a_string(self):
+        doc = json.loads((FIXTURES / "valid" / "full-names.json").read_text(encoding="utf-8"))
+        unit = doc["services"]["units"][0]
+        doc["services"]["units"] = [{**unit, "id": f"u{i}"} for i in range(64)]
+        self.assertEqual(fmt.check_document(doc), [])
+        doc["services"]["units"].append({**unit, "id": "u64"})
+        self.assertEqual([v.code for v in fmt.check_document(doc)], ["over-limit"])
+        doc["services"]["units"] = [{**unit, "id": 5}]
+        self.assertEqual([v.code for v in fmt.check_document(doc)], ["wrong-type"])
+
+
 class Labels(unittest.TestCase):
     def test_normalise(self) -> None:
         self.assertEqual(fmt.normalise_label("s\u00e9ance \u00ab x \u00bb"), "s_ance _ x _")

@@ -2,7 +2,7 @@
 
 A small program that runs on one machine of a fleet and reports the fleet's state (devices, tunnels, Tern hosts and sessions, services) to an administration site, as a signed snapshot sent at a fixed interval. It is published as a NixOS module.
 
-**Status:** the snapshot format and its test data are published (tag `format-v1-rev2`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The machine test (a NixOS VM test) is a later work item.
+**Status:** the snapshot format and its test data are published (tag `format-v1-rev3`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The machine test (a NixOS VM test) is a later work item.
 
 ## What lives here, and what does not
 
@@ -117,7 +117,7 @@ A collector, the sender's children and the `curl` call each settle exactly once 
 
 ## The snapshot format
 
-`socle.fleet-status/v1` is defined by files in this repository, published at a tag (`format-v1-rev2` for the current revision):
+`socle.fleet-status/v1` is defined by files in this repository, published at a tag (`format-v1-rev3` for the current revision):
 
 | File | What it is |
 |---|---|
@@ -132,13 +132,13 @@ A collector, the sender's children and the `curl` call each settle exactly once 
 A receiving project (for instance a JavaScript site) pins a tag and keeps a copy of the files with the digest and the tag's commit:
 
 ```sh
-git clone --depth 1 --branch format-v1-rev2 https://github.com/tyrode-dev/fleet-reporter.git /tmp/reporter
+git clone --depth 1 --branch format-v1-rev3 https://github.com/tyrode-dev/fleet-reporter.git /tmp/reporter
 git -C /tmp/reporter rev-parse HEAD                  # record: the commit the tag points at
 mkdir -p vendor/fleet-reporter && cp -r /tmp/reporter/schema /tmp/reporter/fixtures vendor/fleet-reporter/
 cat /tmp/reporter/fixtures/v1/RECORDED_HASH         # record: the digest
 ```
 
-The same files are available without a clone at `https://raw.githubusercontent.com/tyrode-dev/fleet-reporter/format-v1-rev2/<path>`.
+The same files are available without a clone at `https://raw.githubusercontent.com/tyrode-dev/fleet-reporter/format-v1-rev3/<path>`.
 
 The digest is the SHA-256 of a listing: every file under `schema/` and `fixtures/v1/` except `fixtures/v1/RECORDED_HASH`, paths relative to the repository root sorted bytewise, one line `<sha256 hex of the file>  <path>` and a line feed per file. In JavaScript (Bun or Node), run from the directory that holds `schema/` and `fixtures/`:
 
@@ -162,7 +162,9 @@ const listing = files.map((f) => `${sha(readFileSync(f))}  ${f}\n`).join("");
 console.log(sha(listing)); // equals the recorded digest, or the copy was edited
 ```
 
-The site's check compares that digest with the one it recorded and fails when they differ, then reads `fixtures/v1/manifest.json`: every `valid` file must be accepted by the site's validator, every `invalid` file refused (the file's `code` names the rule). The schema file can be loaded by any JSON Schema 2020-12 validator; it refuses every `invalid` file whose manifest entry says `jsonSchemaRefuses: true`, and the rest need the consistency rules, which the site implements (see `format.py`, one function per rule). A change that a receiver could notice is a new tag and an entry in `CHANGELOG.md`.
+The site's check compares that digest with the one it recorded and fails when they differ, then reads `fixtures/v1/manifest.json`: every `valid` file must be accepted by the site's validator, every `invalid` file refused (the file's `code` names the rule). The schema file can be loaded by any JSON Schema 2020-12 validator; it refuses every `invalid` file whose manifest entry says `jsonSchemaRefuses: true`, and the rest need the consistency rules, which the site implements (see `format.py`, one function per rule). **Parsing rules a receiver must follow** (the reference validator and the fixtures agree on them): parse the raw body strictly, as UTF-8 JSON, with a parser that **reports duplicate object keys** (`JSON.parse` silently keeps the last one and would accept `invalid/duplicate-key.json`; use a duplicate-aware or token-preserving parser, or scan the raw text) and refuses `NaN`, `Infinity` and nesting too deep to parse. Counters are read **by value**: `3`, `3.0` and `3e0` are the same integer, a fractional or non-finite number is refused, and every rule that compares a counter (for instance `sessionCount` against the sessions listed) applies to the value whatever its spelling. The body bound (64 KiB) is checked on the raw bytes before parsing.
+
+A change that a receiver could notice is a new tag and an entry in `CHANGELOG.md`.
 
 ## The signature
 

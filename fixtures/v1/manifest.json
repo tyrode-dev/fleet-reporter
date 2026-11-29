@@ -217,6 +217,20 @@
       "note": "65 peers on one interface."
     },
     {
+      "file": "invalid/units-65.json",
+      "expect": "invalid",
+      "code": "over-limit",
+      "jsonSchemaRefuses": true,
+      "note": "65 units."
+    },
+    {
+      "file": "invalid/label-not-a-string.json",
+      "expect": "invalid",
+      "code": "wrong-type",
+      "jsonSchemaRefuses": true,
+      "note": "A label that is a number, not a string."
+    },
+    {
       "file": "invalid/interfaces-9.json",
       "expect": "invalid",
       "code": "over-limit",
@@ -369,6 +383,13 @@
       "code": "not-an-object",
       "jsonSchemaRefuses": true,
       "note": "A JSON array instead of the document."
+    },
+    {
+      "file": "invalid/session-count-decimal-below-listed.json",
+      "expect": "invalid",
+      "code": "count-below-listed",
+      "jsonSchemaRefuses": false,
+      "note": "sessionCount written as 0.0 with sessions listed: the consistency rules read counters by value."
     },
     {
       "file": "invalid/duplicate-key.json",

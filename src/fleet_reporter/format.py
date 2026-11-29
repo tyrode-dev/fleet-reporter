@@ -192,6 +192,13 @@ class _Check:
         return value
 
 
+def _whole(value: Any) -> int | None:
+    """The integer a counter stands for, whatever its spelling (3, 3.0, 3e0); None when it is not one."""
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return value if type(value) is int else None
+
+
 def _status(c: _Check, value: Any, path: str) -> str | None:
     c.one_of(value, path, STATUSES)
     return value if isinstance(value, str) and value in STATUSES else None
@@ -260,8 +267,8 @@ def check_tern_host(c: _Check, host: Any, path: str, with_id: bool = True) -> No
             c.label(session["name"], f"{p}/name")
             c.boolean(session["shown"], f"{p}/shown")
             c.counter(session["tabs"], f"{p}/tabs")
-        count = host["sessionCount"]
-        if type(count) is int and len(sessions) > count:
+        count = _whole(host["sessionCount"])
+        if count is not None and len(sessions) > count:
             c.add("count-below-listed", f"{path}/sessionCount")
     for i, client in enumerate(c.array(host["clients"], f"{path}/clients", LIMITS["clients"])):
         p = f"{path}/clients/{i}"
