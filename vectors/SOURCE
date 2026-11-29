@@ -1,0 +1,12 @@
+socle-ingest-v1.json is a verbatim copy of the published signature test vectors of the signed-ingest
+format `socle.ingest/v1`, as used by the receiver's reference verifier.
+
+sha256 of the copy: 6198192df495c631f633ac8088da3536a183b75abe4fc9080b04ab8bd58a3c64
+(also in vectors/SHA256SUMS, which the checks verify)
+
+The file is test material. Its key pair was generated once for the vectors and the private half was
+discarded: this repository holds only the public halves, so signatures are verified here and not
+reproduced. The file says so itself in its `notice` field.
+
+To refresh: replace the file with the new published copy of the vectors, byte for byte, and run
+`sha256sum vectors/socle-ingest-v1.json > vectors/SHA256SUMS`.

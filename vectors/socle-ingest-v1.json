@@ -1,0 +1,172 @@
+{
+  "format": "socle.ingest/v1",
+  "notice": "TEST MATERIAL. The key pair was generated once for these vectors and its private half was discarded; it is not a real key and protects nothing. Nothing here may be used outside tests.",
+  "signedBytes": "The signed bytes are the UTF-8 text `socle.ingest/v1`, a line feed, the audience, a line feed, the key id, a line feed, the timestamp as decimal text, a line feed, then the raw body bytes. Each case gives them as signedBytesBase64: a verifier builds them from the other fields and must get the same bytes.",
+  "publicKeyBase64": "UYPWFXd+nypP38BAUUfBMfX8A2ua8YzcdNo8a97vd3Y=",
+  "otherPublicKeyBase64": "jIk5GmuAyleP1fpyDvBTFRW7f3K10Y8Kzhkuz8SgcDM=",
+  "cases": [
+    {
+      "name": "typical json body",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "valid"
+    },
+    {
+      "name": "empty body",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAK",
+      "signatureBase64": "eEBH8E4RZCgfiDinqLCyDHJiXrVpC/+OGI2UEGHs6tzBkq6leIB+T3TrOarXTGQlDLlqqi9+K/ts+w1nTftbBw==",
+      "expect": "valid"
+    },
+    {
+      "name": "utf-8 body",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "key-2",
+      "timestamp": "1795000060",
+      "bodyBase64": "eyJuYW1lIjoic8OpYW5jZSDCqyDDqSDCuyDml6XmnKwifQ==",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmtleS0yCjE3OTUwMDAwNjAKeyJuYW1lIjoic8OpYW5jZSDCqyDDqSDCuyDml6XmnKwifQ==",
+      "signatureBase64": "dmT/VapERXI4ZN48Ymb/VDt+8G0wn6pZuBFicjv0t7+PMSSz5LIuu2CuxBzg2sOQlQAx1GErmndNhvsxXEA7CQ==",
+      "expect": "valid"
+    },
+    {
+      "name": "body with newlines and a zero byte",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000120",
+      "bodyBase64": "CgoA/wpB",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAxMjAKCgoA/wpB",
+      "signatureBase64": "CTPtU9UVJRzUu5lrug/RAeqlDwjPZshb4vbTRi5fS7cKd6pAjrLlNIa/1GlTmtzfDozN6HP+94TnD5hucmPkDw==",
+      "expect": "valid"
+    },
+    {
+      "name": "one body byte changed",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hkbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hkbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "body with a trailing newline added",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0K",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0K",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "body truncated by one byte",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIg==",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIg==",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "another key id",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-2",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0yCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "another audience: another origin",
+      "audience": "https://other.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vb3RoZXIuZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "another audience: another path",
+      "audience": "https://admin.example.test/api/other/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9vdGhlci9pbmdlc3QKY29sbGVjdG9yLTEKMTc5NTAwMDAwMAp7InNjaGVtYSI6ImV4YW1wbGUvMSIsImhvc3QiOiJob3N0LWEiLCJub3RlIjoidGVzdCB2ZWN0b3IifQ==",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "another timestamp",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000001",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDEKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "timestamp written with a leading zero",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "01795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjAxNzk1MDAwMDAwCnsic2NoZW1hIjoiZXhhbXBsZS8xIiwiaG9zdCI6Imhvc3QtYSIsIm5vdGUiOiJ0ZXN0IHZlY3RvciJ9",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBA==",
+      "expect": "invalid"
+    },
+    {
+      "name": "signed under another format identifier",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "1+QUm7cJLl9oy7LM9nrv27KdTfiI4r00aI2Hfi3HstQzPMpfMz9oZhwClPOk6xLYnfZfd5Y6v7SyO3uK8acABQ==",
+      "signatureCoversBytesBase64": "c29jbGUuaW5nZXN0L3YyCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "expect": "invalid"
+    },
+    {
+      "name": "signed by another key",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KCsVDLaa7HK4W8eFExsoRn60M6FcCpMObycRTAyQI35aoC2Pd97gAJKg/lrdPkYBfQ5ljcx+8tmqED6lTaCIBA==",
+      "verifiesUnderKey": "otherPublicKeyBase64",
+      "expect": "invalid"
+    },
+    {
+      "name": "signature 63 bytes",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJ",
+      "expect": "invalid"
+    },
+    {
+      "name": "signature 65 bytes",
+      "audience": "https://admin.example.test/api/fleet-status/ingest",
+      "keyId": "collector-1",
+      "timestamp": "1795000000",
+      "bodyBase64": "eyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signedBytesBase64": "c29jbGUuaW5nZXN0L3YxCmh0dHBzOi8vYWRtaW4uZXhhbXBsZS50ZXN0L2FwaS9mbGVldC1zdGF0dXMvaW5nZXN0CmNvbGxlY3Rvci0xCjE3OTUwMDAwMDAKeyJzY2hlbWEiOiJleGFtcGxlLzEiLCJob3N0IjoiaG9zdC1hIiwibm90ZSI6InRlc3QgdmVjdG9yIn0=",
+      "signatureBase64": "KAcl+CaAvfUfTsJCeWgZQSY4bzcJjeQvc9Ocs0jeo7elhKS/Ea4LTFvu2SaWws6OT3qI5nYRbcMsNId0wszJBAA=",
+      "expect": "invalid"
+    }
+  ],
+  "signatureVerifiedOver": "signedBytesBase64, with the public key of the file, unless a case says otherwise"
+}

@@ -13,6 +13,16 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      nixosModules = rec {
+        fleet-status = import ./nix/module.nix;
+        default = fleet-status;
+      };
+
+      packages = forAllSystems (pkgs: rec {
+        fleet-reporter = pkgs.callPackage ./nix/package.nix { };
+        default = fleet-reporter;
+      });
+
       checks = forAllSystems (pkgs: import ./nix/checks.nix { inherit self pkgs; });
       formatter = forAllSystems (pkgs: import ./nix/formatter.nix { inherit pkgs; });
     };

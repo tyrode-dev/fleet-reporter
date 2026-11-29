@@ -8,7 +8,7 @@ This repository is public.
 - A real machine name, host name, address (IPv4, IPv6, MAC), public key, user name, home path or session name. Test data is synthetic and says so: names such as `host-a` and `peer-1`, addresses from the documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`).
 - Output captured from a real machine, even trimmed.
 
-A check of the repository scans for these and fails on a match.
+A check of the repository scans for these and fails on a match. The one allowance: `vectors/socle-ingest-v1.json` is published test material (its own `notice` says so) and holds the public halves of a throwaway key pair whose private half was discarded; the scan accepts key-shaped values in that file only while the `notice` stands, and anywhere else only a placeholder whose 32 bytes are all equal.
 
 ## How work is done
 

@@ -2,7 +2,7 @@
 
 A small program that runs on one machine of a fleet and reports the fleet's state (devices, tunnels, Tern hosts and sessions, services) to an administration site, as a signed snapshot sent at a fixed interval. It is published as a NixOS module.
 
-**Status:** the snapshot format and its test data are published (tag `format-v1-rev2`); the program and the module follow.
+**Status:** the snapshot format and its test data are published (tag `format-v1-rev2`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The machine test (a NixOS VM test) is a later work item.
 
 ## What lives here, and what does not
 
@@ -11,11 +11,109 @@ A small program that runs on one machine of a fleet and reports the fleet's stat
 | The program: its collector units, the timer, the sender, their sandboxing | Which machines report, and where to |
 | The NixOS module and its options | The values of those options |
 | The snapshot format, versioned, with test data | The signing key |
-| The checks: format, test data | Any real machine name, address, key, user name or path |
+| The checks: format, test data, units, scan | Any real machine name, address, key, user name or path |
 
 A machine's configuration pins this repository, enables the module and sets its options. The site that receives the snapshots pins the same repository for the format and the test data.
 
 See [`AGENTS.md`](AGENTS.md) for the rules of the repository.
+
+## Using the module
+
+```nix
+{
+  inputs.fleet-reporter.url = "github:tyrode-dev/fleet-reporter/<tag>";
+
+  # in the machine's configuration:
+  imports = [ inputs.fleet-reporter.nixosModules.default ];
+
+  services.fleet-status = {
+    enable = true;
+    endpoint = "https://admin.example.test/api/fleet-status/ingest";
+    host = "machine-1";
+    keyId = "collector-1";
+    signingKeyFile = "/run/keys/fleet-status-signing-key"; # a path, never a store path
+    sessionNames = "counts-only";
+    systemUnits = [ "example-daemon" ];
+    userUnits = [ "example-user-unit" ];
+    ternHosts = {
+      host-a = {
+        user = "example-tern";
+        binary = "/opt/example/tern-a";
+        environment.TERN_DAEMON_SOCKET = "/run/example/daemon.sock";
+      };
+      host-b = {
+        user = "example-user";
+        binary = "/opt/example/tern-b";
+        readsHome = true;
+        readsUserUnits = true;
+        environment.XDG_RUNTIME_DIR = "/run/user/1000";
+      };
+    };
+    peerTable = {
+      wireguard.wg-a."AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" = {
+        name = "peer-1";
+        alwaysOn = true;
+      };
+      overlay."192.0.2.10" = "peer-1";
+    };
+    denyAddresses = [ "192.0.2.0/24" ];
+  };
+}
+```
+
+Every value above is a placeholder. No option has a default that names a machine or an address.
+
+| Option | Meaning |
+|---|---|
+| `enable` | Turns the reporter on. Off: the module adds nothing (a check evaluates the whole system with and without it and compares). |
+| `endpoint` | Required. `https` URL, origin and path, no query, fragment or credentials. It is also the audience the signature is bound to, so it must equal, character for character, the audience the receiving site expects. |
+| `host` | Required. The host name in the snapshot: `[a-z0-9-]{1,32}`. The site requires it to equal the host bound to the signing key. |
+| `keyId` | Required. The key's identifier in the site's key registry, `[a-z0-9-]{1,32}`. |
+| `signingKeyFile` | Required. Absolute path of the Ed25519 private key, PKCS#8 PEM (`openssl genpkey -algorithm ed25519`), written as a plain string (never interpolate a Nix path: that would copy the key into the store before the module can refuse it). Received as a path only and delivered to the sender with `LoadCredential=`; a non-canonical path, a path inside the store or one with string context is refused at evaluation. Its directory (at least two levels deep, `/run/secrets/fleet-status/` for instance) is hidden from the sending unit, so it holds the key and nothing the sender needs. The site's registry needs the raw public key: `openssl pkey -in KEY -pubout -outform DER \| tail -c 32 \| base64`. |
+| `sessionNames` | `counts-only` (default): sessions are a count, and a client that names itself through the relay is reported without a name. `names`: session names and such client-reported device labels are reported, normalised to the schema's character set, and nothing else about a session. |
+| `systemUnits` | System units whose state is reported (a name without a type suffix is a service). |
+| `userUnits` | User units whose state is reported; read by the one Tern host with `readsUserUnits = true`, the only host whose fragment may carry them, and exactly these units. They are always listed: with every state `unknown` when that host could not read them. |
+| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits`. |
+| `peerTable.wireguard` | Interface → peer public key → `{ name; alwaysOn; }`. The interfaces named here are the ones reported (at most 8, 64 peers each). A key not listed is reported as `unknown`. `alwaysOn` is the "declared always connected" flag: only such a peer can read as down. Keys stay in the unit that reads WireGuard; the snapshot carries names only. |
+| `peerTable.overlay` | Overlay address → peer name, to name the clients a Tern daemon reports. Never emitted. |
+| `denyAddresses` | Ranges the sending unit cannot reach besides link-local and multicast: the machine's overlay networks. |
+
+The interval is fixed: 60 seconds (`OnBootSec=1min`, `OnUnitActiveSec=60s`, `AccuracySec=5s`); there is no option.
+
+### What the module adds
+
+Four services, one timer, a group `fleet-status` and a tmpfiles rule `d /run/fleet-status 0750 root fleet-status -`. It restarts nothing that exists: the units are only started by the timer, `restartIfChanged` is off on all of them, and a check evaluates a system with and without the module and compares every unit file. The one existing unit whose definition changes is `systemd-tmpfiles-resetup.service`, which NixOS re-runs by itself whenever the set of tmpfiles rules changes, so that the new directory exists; a reviewed preview of the machine's configuration shows that line.
+
+| Unit | Runs as | May | May not |
+|---|---|---|---|
+| `fleet-status-wireguard` | dynamic user, ambient `CAP_NET_ADMIN` only | ask the kernel for WireGuard state over netlink | open an IP socket (`IPAddressDeny=any`, `AF_NETLINK AF_UNIX`); take any input |
+| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket; the carrier also `systemctl --user show` | use the network; hold a capability; write anywhere |
+| `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments and `systemctl show`; sign with the credential; post over HTTPS | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key |
+| `fleet-status.timer` | | start the sender every 60 s | |
+
+All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute` and `SystemCallFilter=@system-service`. Beside each setting, `nix/module.nix` says what evidence it rests on:
+
+| Evidence | Settings |
+|---|---|
+| Recorded as working in the transient-unit experiment on the real machine (specification §4) | the wireguard unit's dynamic user with only `CAP_NET_ADMIN`, `IPAddressDeny=any`, `AF_NETLINK AF_UNIX` (read both interfaces, no TCP, no `/run/secrets`); the Tern collectors with no IP network; the sender as a dynamic user without capability reaching an HTTPS endpoint, with the fragment directory's group; `StandardOutput=truncate:` into a root `0750` directory and `LimitFSIZE=65536`; `ProtectSystem=strict` |
+| This repository's checks (`tests/test_hardening.py`) | `MemoryDenyWriteExecute`: the program, `openssl`, `curl` and stand-ins for `wg` and `tern` run with the kernel's write-xor-execute rule on (`PR_SET_MDWE`, the rule systemd switches on), and the rule is shown to be in force. `SystemCallFilter=@system-service`: every system call of a full tick, traced with `strace`, is in the set `systemd-analyze syscall-filter @system-service` prints |
+| The specification's design, not run on a real machine | the remaining sandboxing settings; `CapabilityBoundingSet=` empty on the sender and the Tern collectors; the sender's `IPAddressDeny` of link-local and multicast |
+| Waits for the owner (`tools/owner_run.py`, below) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
+
+### Hand-off and failures
+
+A collector never writes a file: systemd opens `/run/fleet-status/<section>.json` as the collector's standard output before dropping privileges. The sender treats each fragment as untrusted input: it opens it relative to the directory without following links and without blocking, refuses anything that is not a regular file, reads at most 16 KiB, takes the section from the file name, and validates the content against its part of the schema; peer names must be in the table (or `unknown`). A fragment older than 150 s makes its section `stale`.
+
+Every unsuccessful part of a run ends as one journal line and nothing more: `evt=fleet.collector.terminal stage=<stage> reason=<reason> section=<section|sender>`, with the stage and reason from a closed list, and for a failed section the same pair is its entry in `errors`.
+
+| Stage | Reasons |
+|---|---|
+| `collect` | `unavailable`, `timeout`, `exit-failure`, `no-output` |
+| `handoff` | `oversize`, `not-regular-file`, `invalid`, `unknown-peer-name` |
+| `sign` (journal only) | `key-missing`, `key-invalid` |
+| `send` (journal only) | `network`, `timeout`, `redirect`, `rejected` |
+
+A collector, the sender's children and the `curl` call each settle exactly once (`src/fleet_reporter/children.py`): a timeout, an overflow, a closed pipe and a late exit all report to one settler, the first report is the outcome and later ones are dropped. Sending uses `curl --proto =https --max-redirs 0 --max-time 10`; a non-2xx answer fails the unit; nothing retries inside a run.
 
 ## The snapshot format
 
@@ -66,6 +164,50 @@ console.log(sha(listing)); // equals the recorded digest, or the copy was edited
 
 The site's check compares that digest with the one it recorded and fails when they differ, then reads `fixtures/v1/manifest.json`: every `valid` file must be accepted by the site's validator, every `invalid` file refused (the file's `code` names the rule). The schema file can be loaded by any JSON Schema 2020-12 validator; it refuses every `invalid` file whose manifest entry says `jsonSchemaRefuses: true`, and the rest need the consistency rules, which the site implements (see `format.py`, one function per rule). A change that a receiver could notice is a new tag and an entry in `CHANGELOG.md`.
 
+## The signature
+
+The signed bytes are those of `socle.ingest/v1` (the format identifier, the audience, the key id, the timestamp as decimal text, each followed by a line feed, then the raw body). `vectors/socle-ingest-v1.json` is a verbatim copy of the published signature test vectors of the signed-ingest format, as used by the receiver's reference verifier, with its description in `vectors/SOURCE` and its hash in `vectors/SHA256SUMS`. Their key pair was generated once and its private half discarded, so this repository holds public halves only: the checks build the signed bytes with the sender's code and compare them with every case, verify every recorded signature with the public half (valid cases verify, every invalid case does not), and verify signatures the sender makes with a throwaway key at run time over the same construction. What is not proven: that the sender, given the vectors' private key, reproduces the vectors' signatures byte for byte (that key no longer exists).
+
 ## Checks
 
-`nix flake check` from a clean clone runs every check; no network and no machine is needed once the inputs are in the store.
+`nix flake check` from a clean clone runs every check; no network and no machine is needed once the inputs are in the store. Under an empty environment the run needs `HOME` (a writable home for Nix's caches) and `PATH` (to find `nix`); nothing else.
+
+| Check | What it shows |
+|---|---|
+| `published-hash` | the schema and fixtures hash to `fixtures/v1/RECORDED_HASH`, and the check fails on an edited, added or removed file; the vectors are the recorded copy |
+| `format` | the reference validator and the schema file give each fixture its manifest verdict, for exactly its own reason |
+| `sender` | assembly and signing reproduce every fixture from the fragments it implies; a fragment with an error gives a valid partial snapshot; hostile fragments (symlink, FIFO, directory, oversized, malformed, foreign peer name) become error markers; every unsuccessful run emits exactly one classified event; a run settles once; the signed bytes match the vectors; `counts-only` carries no session name and `names` names and labels and nothing else; the stub receiver and the unit converter work |
+| `hardening` | the program under the kernel's write-xor-execute rule, and its system calls against `@system-service` |
+| `module` | the module evaluates; its options, units, sandboxing, hand-off and footprint are as described above; misconfigurations are refused |
+| `scan` | the repository holds no key, token, address outside the documentation ranges, home path or endpoint outside a short list, and the scan fails on planted examples |
+| `style` | `ruff` and `nixfmt` |
+
+`nix fmt` formats the Nix and Python files.
+
+## Waiting for the owner
+
+Two acceptance lines need the real machine and the real Tern binary, and are not run by the checks. Both are run by hand, before activation, with one command that runs everything against a local stub receiver, uses a throwaway key (the real signing key and the real instance are never touched) and leaves nothing behind:
+
+```sh
+# 1. In a checkout of the fleet configuration that declares the module (nothing is activated):
+TOP=$(nix build --no-link --print-out-paths .#nixosConfigurations.<machine>.config.system.build.toplevel)
+# 2. From a checkout of this repository, on the machine:
+sudo python3 tools/owner_run.py --units-dir "$TOP/etc/systemd/system" --endpoint-host <host of the real endpoint>
+```
+
+`tools/owner_run.py` (it refuses to start when `/run/fleet-status` already exists, so it can never truncate a running reporter's fragments):
+
+1. creates the group `fleet-status` and `/run/fleet-status` only when they are missing, and removes exactly what it created at the end, with the stub, the throwaway key and its private working directory, whatever happened;
+2. runs each Tern collector four times with its real unit properties (all settings, without `MemoryDenyWriteExecute`, without `SystemCallFilter`, without both) and judges **every** run by the fragment the collector wrote, not by its exit status: a collector whose daemon did not answer exits 0 and leaves an error marker, and that counts as a failure;
+3. runs the WireGuard collector and the Tern collectors, then the sender against the stub with a throwaway key. The stub answers 204 only for a snapshot that is schema-valid, **complete** (no entry in `errors`: a partial snapshot is not evidence that the real collectors worked), and free of every literal in a list built from the machine itself (its peer keys, endpoint and allowed addresses, account name, home path) and of any key-, address- or path-shaped value;
+4. runs the sender with a missing key (it must report `sign/key-missing`: this exercises the module's `SetCredential=` default), checks inside the sender's sandbox that the key's directory is not readable, and resolves the real endpoint host there under the sender's address-family filter (no connection is made, nothing is posted to the real endpoint).
+
+It prints one line per run and ends with `PASSED` or `FAILED: ...`. Write the matrix result into the table below; a setting under which a Tern collector fails while it succeeds without it is dropped from that collector in `nix/module.nix` with the reason recorded here; a setting that passes is confirmed. The individual pieces are `tools/hand_run.py` (one unit, `--matrix`, `--exec`) and `tools/stub_receiver.py` (the stub; `--allow-partial` to accept a partial snapshot).
+
+| Unit | All settings | Without MDWE | Without syscall filter | Without both |
+|---|---|---|---|---|
+| `fleet-status-tern-<id>` for each Tern host | not run | not run | not run | not run |
+
+## Maintaining
+
+Changing the format: edit `tools/make_fixtures.py` and the schema, run `python tools/make_fixtures.py`, then `tools/published-hash --write`, add an entry to `CHANGELOG.md`, and publish a new tag `format-vN` (a breaking change is a new schema version). Refreshing the vectors: see `vectors/SOURCE`.

@@ -2,6 +2,19 @@
 
 The snapshot format is versioned (`socle.fleet-status/v1`). A change that a receiver could notice changes the version and is described here with the action for the receiver. Revisions of the format are tagged `format-vN` (the current one is `format-v1-rev2`; the tag `format-v1` was withdrawn and must not be used); the receiving site pins one tag.
 
+## Unreleased
+
+The module, the units, the sender and the checks: see `README.md`.
+
+- The module's options are those of the work item plus `denyAddresses` (the ranges the sending unit cannot reach, because the overlays' ranges are the machine's to name) and, per Tern host, `readsHome` and `readsUserUnits`; the peer table is `peerTable` with a `wireguard` part (interface, key, name, `alwaysOn`) and an `overlay` part (address, name).
+- The sender takes the `collect` reason of a failed collector from the unit's recorded result (`Result=timeout` is `timeout`, any other failure `exit-failure`) before it reads the fragment; an empty or missing fragment is `no-output`.
+- The fragment of a collector is the part of the schema it feeds (WireGuard: `{"interfaces": [...]}`; a Tern host: the host's entry without its `id`, plus `units` for the user units its collector reads) or `{"error": "unavailable"}` / `{"error": "timeout"}`; the Tern host id comes from the file name.
+- Only the Tern host declared as the user-unit carrier may report user units, and exactly the declared ones; a fragment that breaks this is refused on its own and the other sections still arrive. Declared user units are always listed (`unknown` states when their reader failed).
+- Values taken from a daemon's answer are reduced field by field: a window is a lower-case word or `other`, a version a version-shaped token or `unknown`, names must be strings, and a label that looks like an address is replaced by the collector and refused by the sender.
+- A fragment rewritten while it is read is refused; a WireGuard dump without an interface header is not a healthy interface with no peers; interface reads are joined before a collector answers.
+- The module refuses a collector account that is empty, numeric, root or has uid 0, and a signing key path that is not canonical, has string context, or sits in a directory the sender needs; the key's directory is made inaccessible to the sender, and an empty `SetCredential=` default lets a missing key be reported as `sign/key-missing`.
+- By-hand tools: `tools/owner_run.py` runs the whole owner procedure and removes what it created; `tools/hand_run.py` judges collectors by their fragments; `tools/stub_receiver.py` refuses partial snapshots by default.
+
 ## format-v1-rev2
 
 First published revision of the snapshot format `socle.fleet-status/v1` (an earlier publication under the tag `format-v1` was withdrawn: pin `format-v1-rev2`).

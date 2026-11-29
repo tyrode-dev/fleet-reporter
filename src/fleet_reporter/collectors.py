@@ -1,0 +1,186 @@
+"""The collectors: each prints one JSON fragment on standard output and writes nothing else.
+
+A collector builds its fragment from an allow-list. A failure it can name is a fragment
+`{"error": "<reason>"}` and exit status 0; anything else (a crash, a kill, a timeout of the unit)
+is left to systemd's recorded result, which the sender reads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from . import units
+from .children import ChildResult, run_child
+from .config import TernConfig, WireguardConfig
+from .format import LIMITS
+from .labels import safe_label, version_word, window_word
+
+CHILD_TIMEOUT_S = 5
+MAX_CHILD_BYTES = 1024 * 1024
+CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]{1,48})")
+
+
+class Unavailable(Exception):
+    """The daemon or interface did not answer. `reason` is `unavailable` or `timeout`."""
+
+    def __init__(self, reason: str = "unavailable") -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _answer(result: ChildResult) -> bytes:
+    if result.outcome == "timeout":
+        raise Unavailable("timeout")
+    if result.outcome != "ok":
+        raise Unavailable("unavailable")
+    return result.stdout
+
+
+async def wireguard(cfg: WireguardConfig, now: float) -> dict[str, Any]:
+    async def one(name: str, peers: dict[str, tuple[str, bool]]) -> dict[str, Any]:
+        result = await run_child([cfg.wg, "show", name, "dump"], timeout_s=CHILD_TIMEOUT_S, max_bytes=MAX_CHILD_BYTES)
+        text = _answer(result).decode("utf-8", "replace")
+        # The first line is the interface itself and carries its private key: it is dropped before anything else is
+        # read. Only its shape is checked (private key, public key, port, firewall mark), and no field is kept.
+        header, newline, rest = text.partition("\n")
+        shaped = bool(newline) and len(header.split("\t")) == 4
+        del text, header
+        if not shaped:
+            raise Unavailable
+        out = []
+        for line in rest.splitlines():
+            fields = line.split("\t")
+            if len(fields) < 8:
+                raise Unavailable
+            try:
+                handshake, rx, tx = int(fields[4]), int(fields[5]), int(fields[6])
+            except ValueError:
+                raise Unavailable from None
+            declared = peers.get(fields[0])
+            out.append(
+                {
+                    "name": declared[0] if declared else "unknown",
+                    "lastHandshakeAgeS": None if handshake == 0 else max(0, int(now) - handshake),
+                    "keepalive": bool(declared and declared[1]),
+                    "rxBytes": rx,
+                    "txBytes": tx,
+                }
+            )
+        return {"name": safe_label(name), "peers": out[: LIMITS["peers"]]}
+
+    interfaces = list(cfg.interfaces.items())[: LIMITS["interfaces"]]
+    # Every interface read is joined before the collector answers: one failure never cancels another mid-settlement.
+    outcomes = await asyncio.gather(*(one(n, p) for n, p in interfaces), return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, Unavailable):
+            raise outcome
+        if isinstance(outcome, BaseException):
+            raise Unavailable from None
+    return {"interfaces": list(outcomes)}
+
+
+def _hop(client: dict[str, Any]) -> dict[str, Any]:
+    identity = client.get("identity")
+    hops = identity.get("hops") if isinstance(identity, dict) else None
+    return hops[0] if isinstance(hops, list) and hops and isinstance(hops[0], dict) else {}
+
+
+def _client(client: Any, cfg: TernConfig) -> dict[str, Any] | None:
+    if not isinstance(client, dict) or client.get("kind") not in ("window", "remote"):
+        return None
+    hop = _hop(client)
+    origin = hop.get("from") if isinstance(hop.get("from"), str) else None
+    if hop.get("method") == "local":
+        via = "local"
+    elif origin == "relay":
+        via = "relay"
+    elif origin is not None and origin in cfg.overlay:
+        via = "wg-tern"
+    else:
+        via = "direct"
+    peer: dict[str, str] | None = None
+    if origin is not None and origin in cfg.overlay:
+        peer = {"name": cfg.overlay[origin], "source": "inventory"}
+    elif cfg.session_names == "names":
+        principal = hop.get("principal")
+        claimed = CLAIMED_RE.search(principal) if isinstance(principal, str) else None
+        if claimed:
+            peer = {"name": safe_label(claimed["name"]), "source": "claimed"}
+    return {
+        "kind": client["kind"],
+        "window": window_word(client.get("window")),
+        "via": via,
+        "peer": peer,
+    }
+
+
+async def tern(cfg: TernConfig) -> dict[str, Any]:
+    inspect, version = await asyncio.gather(
+        run_child([cfg.binary, "inspect", "--json"], timeout_s=CHILD_TIMEOUT_S, max_bytes=MAX_CHILD_BYTES),
+        run_child([cfg.binary, "--version"], timeout_s=CHILD_TIMEOUT_S, max_bytes=4096),
+    )
+    try:
+        data = json.loads(_answer(inspect))
+        sessions, panes, clients = data["sessions"], data["panes"], data["clients"]
+        if not all(isinstance(x, list) for x in (sessions, panes, clients)):
+            raise Unavailable
+        listed = [
+            {"name": safe_label(s["name"]), "shown": s["shown"] is True, "tabs": _count(s["tabs"])} for s in sessions
+        ]
+        host: dict[str, Any] = {
+            "version": version_word(_version(version)),
+            "sessionCount": len(sessions),
+            "panes": len(panes),
+            "working": sum(1 for p in panes if isinstance(p, dict) and p.get("working") is True),
+            "clients": [c for c in (_client(c, cfg) for c in clients) if c is not None][: LIMITS["clients"]],
+        }
+        if cfg.session_names == "names":
+            host["sessions"] = listed[: LIMITS["sessions"]]
+    except (ValueError, KeyError, TypeError):
+        raise Unavailable from None
+    if cfg.user_units:
+        try:
+            props = await units.show(cfg.systemctl, list(cfg.user_units), user=True)
+            host["units"] = [units.entry(n, props[n], "user") for n in cfg.user_units]
+        except units.ShowError:
+            # The host's own answer stands; its user units are listed with every state unknown, not left out.
+            host["units"] = [units.unknown_entry(n, "user") for n in cfg.user_units]
+    return host
+
+
+def _version(result: ChildResult) -> str:
+    words = result.stdout.decode("utf-8", "replace").split() if result.outcome == "ok" else []
+    return words[1] if len(words) > 1 else "unknown"
+
+
+def _count(value: Any) -> int:
+    if not isinstance(value, list):
+        raise TypeError("a list was expected")
+    return len(value)
+
+
+def _emit(make: Callable[[], Awaitable[dict[str, Any]]]) -> int:
+    try:
+        try:
+            fragment = asyncio.run(make())
+        except Unavailable as exc:
+            fragment = {"error": exc.reason}
+        sys.stdout.write(json.dumps(fragment, separators=(",", ":")))
+        sys.stdout.flush()
+        return 0
+    except BaseException:  # noqa: BLE001 - nothing of the failure is written; systemd records the result
+        return 1
+
+
+def run_wireguard(config_path: str) -> int:
+    return _emit(lambda: wireguard(WireguardConfig.load(config_path), time.time()))
+
+
+def run_tern(config_path: str) -> int:
+    return _emit(lambda: tern(TernConfig.load(config_path)))

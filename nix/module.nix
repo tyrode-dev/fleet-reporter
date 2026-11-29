@@ -1,0 +1,500 @@
+# NixOS module `services.fleet-status`: the fleet reporter's units, timer and tmpfiles rule.
+#
+# Evidence marks used beside each hardening setting:
+#   [spike]  recorded as working in the transient-unit experiment on the real machine (specification, section 4)
+#   [spec]   the design of the specification (section 6); not exercised on a real machine yet
+#   [test]   exercised by this repository's checks (tests/test_hardening.py)
+#   [owner]  waits for the owner's run against the real Tern binary (README, "Waiting for the owner")
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.fleet-status;
+  inherit (lib)
+    mkOption
+    mkEnableOption
+    mkIf
+    types
+    ;
+
+  reporter = pkgs.callPackage ./package.nix { };
+  python = "${pkgs.python3}/bin/python3";
+  main = "${reporter}/libexec/fleet-reporter/main.py";
+  systemctl = "${config.systemd.package}/bin/systemctl";
+
+  idType = types.strMatching "[a-z0-9-]{1,32}";
+  labelType = types.strMatching "[A-Za-z0-9 ._:@+-]{1,48}";
+  unitType = types.strMatching "[A-Za-z0-9:_.@\\-]{1,200}";
+
+  # The Tern host whose collector reads the user units (the assertions allow at most one).
+  carrierId =
+    let
+      ids = lib.attrNames (lib.filterAttrs (_: h: h.readsUserUnits) cfg.ternHosts);
+    in
+    if ids == [ ] then null else lib.head ids;
+
+  # The directory that holds the signing key: masked from the sender, which receives the key as a credential.
+  keyDir = builtins.dirOf cfg.signingKeyFile;
+
+  fragmentDir = "/run/fleet-status";
+  keyDirsTheSenderNeeds = [
+    "/run/systemd"
+    "/run/dbus"
+    "/run/fleet-status"
+    "/run/user"
+    "/run/current-system"
+    "/run/wrappers"
+  ];
+  group = "fleet-status";
+
+  allInterfaces = lib.attrNames cfg.peerTable.wireguard;
+  peerNames = lib.unique (
+    lib.concatMap (peers: map (peer: peer.name) (lib.attrValues peers)) (
+      lib.attrValues cfg.peerTable.wireguard
+    )
+    ++ lib.attrValues cfg.peerTable.overlay
+  );
+
+  config' = name: value: pkgs.writeText "fleet-status-${name}.json" (builtins.toJSON value);
+
+  senderConfig = config' "sender" {
+    inherit (cfg) host keyId endpoint;
+    inherit (cfg) sessionNames;
+    fragmentDir = fragmentDir;
+    # Names only. The keys and addresses of the peer table are read by the units that need them.
+    inventoryNames = peerNames;
+    ternHosts = lib.attrNames cfg.ternHosts;
+    systemUnits = cfg.systemUnits;
+    userUnits = cfg.userUnits;
+    userUnitCarrier = carrierId;
+    credential = "signing-key";
+    inherit systemctl;
+    openssl = "${pkgs.openssl.bin}/bin/openssl";
+    curl = "${pkgs.curl.bin}/bin/curl";
+  };
+
+  wireguardConfig = config' "wireguard" {
+    wg = "${pkgs.wireguard-tools}/bin/wg";
+    interfaces = lib.mapAttrs (
+      _: peers: lib.mapAttrs (_: peer: { inherit (peer) name alwaysOn; }) peers
+    ) cfg.peerTable.wireguard;
+  };
+
+  ternConfig =
+    id: host:
+    config' "tern-${id}" {
+      binary = host.binary;
+      inherit (cfg) sessionNames;
+      overlay = cfg.peerTable.overlay;
+      userUnits = if host.readsUserUnits then cfg.userUnits else [ ];
+      inherit systemctl;
+    };
+
+  # What every unit has. All settings of this block are [spec] except where the unit says otherwise.
+  common = {
+    Type = "oneshot";
+    NoNewPrivileges = true; # [spec] [test: no privilege change is attempted]
+    ProtectSystem = "strict"; # [spike] collectors and sender wrote nothing outside their output
+    PrivateTmp = true; # [spec]
+    ProtectKernelTunables = true; # [spec]
+    ProtectControlGroups = true; # [spec]
+    RestrictSUIDSGID = true; # [spec]
+    RestrictNamespaces = true; # [spec]
+    LockPersonality = true; # [spec]
+    # [spec] [test] the program, openssl, curl and the stand-ins run with the kernel's write-xor-execute rule on
+    # (tests/test_hardening.py). [owner] the real Tern binary has not been run under it.
+    MemoryDenyWriteExecute = true;
+    # [spec] [test] the system calls of those same runs are all in @system-service. [owner] same limit as above.
+    SystemCallFilter = [ "@system-service" ];
+    # [spec] A hung child must not leave a collector activating for ever: the timeout turns a hang into a
+    # classified failure the sender reads from the unit's recorded result.
+    TimeoutStartSec = 30;
+    CapabilityBoundingSet = ""; # [spec] no capability; the wireguard unit overrides it
+  };
+
+  # A collector does not write files: systemd opens the fragment before dropping privileges, so the
+  # collector cannot create, replace or link any other path in the directory (directory is root:fleet-status 0750).
+  # [spike] StandardOutput=truncate: into a root 0750 directory; LimitFSIZE=65536 cut an oversized writer and failed it.
+  collectorOutput = section: {
+    StandardOutput = "truncate:${fragmentDir}/${section}.json";
+    LimitFSIZE = 65536;
+  };
+
+  hardeningFor = {
+    restartIfChanged = false;
+    stopIfChanged = false;
+  };
+
+  wireguardService = hardeningFor // {
+    description = "Fleet status: read WireGuard state";
+    after = [ "systemd-tmpfiles-setup.service" ];
+    serviceConfig =
+      common
+      // collectorOutput "wireguard"
+      // {
+        ExecStart = "${python} -B -s -E ${main} collect-wireguard ${wireguardConfig}";
+        # [spike] a dynamic non-root user with only an ambient CAP_NET_ADMIN read both interfaces.
+        DynamicUser = true;
+        AmbientCapabilities = [ "CAP_NET_ADMIN" ];
+        CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
+        # [spike] with these two the unit could not open a TCP connection and could not read /run/secrets.
+        IPAddressDeny = "any";
+        RestrictAddressFamilies = [
+          "AF_NETLINK"
+          "AF_UNIX"
+        ];
+        ProtectHome = true; # [spec]
+      };
+  };
+
+  ternService =
+    id: host:
+    hardeningFor
+    // {
+      description = "Fleet status: read Tern host ${id}";
+      after = [ "systemd-tmpfiles-setup.service" ];
+      environment = host.environment;
+      serviceConfig =
+        common
+        // collectorOutput "tern-${id}"
+        // {
+          ExecStart = "${python} -B -s -E ${main} collect-tern ${ternConfig id host}";
+          User = host.user;
+          # [spike] tern inspect worked as the daemon's own account and as the primary user with no IP network.
+          IPAddressDeny = "any";
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+          # [spec] the Tern binary of a host may live under the home profile, which must stay readable.
+          ProtectHome = if host.readsHome then "read-only" else true;
+        };
+    };
+
+  sendService = hardeningFor // {
+    description = "Fleet status: assemble, sign and send the snapshot";
+    after = [
+      "network-online.target"
+      "systemd-tmpfiles-setup.service"
+    ]
+    ++ collectorUnits;
+    wants = [ "network-online.target" ] ++ collectorUnits;
+    serviceConfig = common // {
+      ExecStart = "${python} -B -s -E ${main} send ${senderConfig}";
+      # [spike] a dynamic user with no capability could reach an HTTPS endpoint and read unit states.
+      DynamicUser = true;
+      SupplementaryGroups = [ group ]; # [spike] only with the directory's group can the fragments be read
+      LoadCredential = "signing-key:${cfg.signingKeyFile}"; # [spec] the key reaches the unit as a credential only
+      # [owner] An empty default of the same credential: when the key file is missing the manager can still start the
+      # unit, the sender sees an empty credential and reports `sign/key-missing`, and it never signs with a fallback
+      # (an empty file is refused). LoadCredential takes priority over SetCredential (systemd.exec). Confirmed by the
+      # by-hand run of this unit with a missing key (README).
+      SetCredential = "signing-key:";
+      # [spec] The directory that holds the key, and its siblings, are not visible to the sender; only the credential
+      # the manager hands over is. [owner] Confirmed by the by-hand run (README).
+      InaccessiblePaths = [ keyDir ];
+      # [spec] No AF_NETLINK: the sender holds no capability and has no business with interfaces. [owner] Name
+      # resolution of the real endpoint under this filter is exercised by the by-hand run of this unit (README).
+      RestrictAddressFamilies = [
+        "AF_INET"
+        "AF_INET6"
+        "AF_UNIX" # the system bus, for systemctl show
+      ];
+      # [spec] the sender cannot reach link-local addresses nor the overlay networks; [owner] ranges are the machine's.
+      IPAddressDeny = [
+        "link-local"
+        "multicast"
+      ]
+      ++ cfg.denyAddresses;
+      ProtectHome = true; # [spec]
+    };
+  };
+
+  collectorUnits = [
+    "fleet-status-wireguard.service"
+  ]
+  ++ map (id: "fleet-status-tern-${id}.service") (lib.attrNames cfg.ternHosts);
+
+  unitSuffixes = [
+    ".service"
+    ".socket"
+    ".timer"
+    ".target"
+    ".mount"
+    ".path"
+  ];
+  normalise =
+    name: if lib.any (s: lib.hasSuffix s name) unitSuffixes then name else "${name}.service";
+in
+{
+  options.services.fleet-status = {
+    enable = mkEnableOption "the fleet reporter: collectors and a sender that posts a signed snapshot of this machine's state every 60 seconds";
+
+    endpoint = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "https://admin.example.test/api/fleet-status/ingest";
+      description = ''
+        The URL snapshots are posted to: origin and path, `https`, no query, no credentials. It is also the
+        audience the signature is bound to, so it must equal, character for character, the audience the
+        receiving site expects. Required: a wrong default would send the first report to the wrong place.
+      '';
+    };
+
+    host = mkOption {
+      type = types.nullOr idType;
+      default = null;
+      example = "machine-1";
+      description = "The host name carried in the snapshot. The receiving site requires it to equal the host bound to the signing key; lower-case letters, digits and `-`, at most 32 characters.";
+    };
+
+    keyId = mkOption {
+      type = types.nullOr idType;
+      default = null;
+      example = "collector-1";
+      description = "The identifier of the signing key in the receiving site's key registry (sent as `x-socle-key`).";
+    };
+
+    signingKeyFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/run/secrets/fleet-status-signing-key";
+      description = ''
+        Absolute path of the Ed25519 private key (PKCS#8 PEM, as `openssl genpkey -algorithm ed25519` writes it)
+        that signs the snapshots. Received only as a path and delivered to the sender as a credential; it is
+        never read at evaluation and never enters the store. It must be a canonical absolute path (no `.` or `..`
+        segment, no `//`), outside the store, and a plain string: never interpolate a Nix path or a derivation into
+        it, which would copy the key into the store before this module can refuse it. Its directory is made
+        inaccessible to the sending unit, so it must be a directory of its own at least two levels deep (for
+        instance `/run/secrets/fleet-status/key`), not `/run` or `/etc`, and not a directory the sender needs.
+      '';
+    };
+
+    sessionNames = mkOption {
+      type = types.enum [
+        "counts-only"
+        "names"
+      ];
+      default = "counts-only";
+      description = ''
+        `counts-only`: Tern sessions are reported as a count, and a client that names itself (through the
+        relay) is reported without a name. `names`: session names and such client-reported device labels are
+        reported, after normalisation to the schema's character set, and nothing else about a session.
+      '';
+    };
+
+    systemUnits = mkOption {
+      type = types.listOf unitType;
+      default = [ ];
+      example = [ "example-daemon.service" ];
+      description = "System units whose state is reported. A name without a type suffix is a service. At most 64 units in total with `userUnits`.";
+      apply = map normalise;
+    };
+
+    userUnits = mkOption {
+      type = types.listOf unitType;
+      default = [ ];
+      example = [ "example-user-unit.service" ];
+      description = "User units whose state is reported, read by the Tern host that sets `readsUserUnits` (the one whose account runs the user manager). Needs `XDG_RUNTIME_DIR` in that host's `environment`.";
+      apply = map normalise;
+    };
+
+    ternHosts = mkOption {
+      default = { };
+      description = "The Tern hosts to report, by id (lower-case letters, digits and `-`, at most 32 characters). Each gets its own collector unit running as its own account, without network. At most 8.";
+      type = types.attrsOf (
+        types.submodule {
+          options = {
+            user = mkOption {
+              type = types.str;
+              example = "tern-example";
+              description = "The account that owns the daemon; the collector runs as this user, so no process crosses a user boundary.";
+            };
+            binary = mkOption {
+              type = types.strMatching "/.*";
+              example = "/path/to/tern";
+              description = "Absolute path of the `tern` executable that answers `inspect --json` and `--version`.";
+            };
+            environment = mkOption {
+              type = types.attrsOf types.str;
+              default = { };
+              example = {
+                TERN_DAEMON_SOCKET = "/path/to/daemon.sock";
+              };
+              description = "Environment of the collector unit: whatever the daemon's client needs to find its socket.";
+            };
+            readsHome = mkOption {
+              type = types.bool;
+              default = false;
+              description = "The binary or the runtime state lives under /home: the unit then sees it read-only instead of not at all.";
+            };
+            readsUserUnits = mkOption {
+              type = types.bool;
+              default = false;
+              description = "This collector also reports `userUnits` (it runs as the account whose user manager owns them). At most one host.";
+            };
+          };
+        }
+      );
+    };
+
+    peerTable = mkOption {
+      default = { };
+      description = ''
+        What the units need to give peers a name. Public keys and addresses stay in the unit that reads them
+        and are never emitted; a snapshot carries names only.
+      '';
+      type = types.submodule {
+        options = {
+          wireguard = mkOption {
+            default = { };
+            example = {
+              wg-example = {
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" = {
+                  name = "peer-1";
+                  alwaysOn = true;
+                };
+              };
+            };
+            description = "Interface name to peer public key to peer. The interfaces named here are the ones reported (at most 8, at most 64 peers each). A key that is not listed is reported as `unknown`.";
+            type = types.attrsOf (
+              types.attrsOf (
+                types.submodule {
+                  options = {
+                    name = mkOption {
+                      type = labelType;
+                      description = "The peer's name in the snapshot (letters, digits and ` ._:@+-`, at most 48 characters). `unknown` is reserved.";
+                    };
+                    alwaysOn = mkOption {
+                      type = types.bool;
+                      default = false;
+                      description = "The peer is declared always connected: the page may call it down, not merely idle, when it stops handshaking.";
+                    };
+                  };
+                }
+              )
+            );
+          };
+          overlay = mkOption {
+            type = types.attrsOf labelType;
+            default = { };
+            example = {
+              "192.0.2.10" = "peer-1";
+            };
+            description = "Overlay address of a peer to its name, used to name the clients a Tern daemon reports. The addresses are never emitted.";
+          };
+        };
+      };
+    };
+
+    denyAddresses = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "192.0.2.0/24" ];
+      description = "Address ranges the sender cannot reach besides link-local and multicast: the overlay networks of the machine. Applied as `IPAddressDeny=` on the sending unit.";
+    };
+  };
+
+  config = mkIf cfg.enable {
+    assertions =
+      let
+        ternCount = lib.length (lib.attrNames cfg.ternHosts);
+        interfaceCount = lib.length allInterfaces;
+        carriers = lib.filter (h: h.readsUserUnits) (lib.attrValues cfg.ternHosts);
+      in
+      [
+        {
+          assertion =
+            cfg.endpoint != null
+            && builtins.match "https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^?#[:space:]@]*" cfg.endpoint != null;
+          message = "services.fleet-status.endpoint must be set to an https URL with a path, without query, fragment or credentials.";
+        }
+        {
+          assertion = cfg.host != null && cfg.keyId != null;
+          message = "services.fleet-status.host and services.fleet-status.keyId must be set: no default names a real machine.";
+        }
+        {
+          assertion =
+            cfg.signingKeyFile != null
+            && !(builtins.hasContext cfg.signingKeyFile)
+            && builtins.match "(/[A-Za-z0-9._@:+-]+)+" cfg.signingKeyFile != null
+            && lib.all (s: s != "." && s != "..") (lib.splitString "/" cfg.signingKeyFile)
+            && cfg.signingKeyFile != builtins.storeDir
+            && !(lib.hasPrefix "${builtins.storeDir}/" cfg.signingKeyFile)
+            && builtins.match "/[^/]+/[^/]+(/.*)?" keyDir != null
+            && !(lib.any (p: keyDir == p || lib.hasPrefix "${p}/" keyDir) keyDirsTheSenderNeeds);
+          message = "services.fleet-status.signingKeyFile must be a canonical absolute path given as a plain string, outside the Nix store, in a directory at least two levels deep that is not one the sender needs (it is read at run time, never copied, and its directory is hidden from the sender).";
+        }
+        {
+          assertion = lib.all (n: builtins.match "[a-z0-9-]{1,32}" n != null) (lib.attrNames cfg.ternHosts);
+          message = "services.fleet-status.ternHosts: every id must match [a-z0-9-]{1,32}.";
+        }
+        {
+          assertion = ternCount <= 8 && interfaceCount <= 8;
+          message = "services.fleet-status: at most 8 Tern hosts and 8 WireGuard interfaces (the snapshot format's limits).";
+        }
+        {
+          assertion = lib.all (n: builtins.match "[A-Za-z0-9_][A-Za-z0-9._-]{0,14}" n != null) allInterfaces;
+          message = "services.fleet-status.peerTable.wireguard: interface names are at most 15 characters from [A-Za-z0-9._-] and do not start with '-' or '.'.";
+        }
+        {
+          assertion = lib.all (peers: lib.length (lib.attrNames peers) <= 64) (
+            lib.attrValues cfg.peerTable.wireguard
+          );
+          message = "services.fleet-status.peerTable.wireguard: at most 64 peers per interface.";
+        }
+        {
+          assertion = lib.all (
+            peers: lib.all (k: builtins.match "[A-Za-z0-9+/]{43}=" k != null) (lib.attrNames peers)
+          ) (lib.attrValues cfg.peerTable.wireguard);
+          message = "services.fleet-status.peerTable.wireguard: peer keys are WireGuard public keys (44 characters of base64).";
+        }
+        {
+          assertion = !(lib.elem "unknown" peerNames);
+          message = "services.fleet-status.peerTable: the name `unknown` is reserved for keys the table does not list.";
+        }
+        {
+          assertion = lib.length cfg.systemUnits + lib.length cfg.userUnits <= 64;
+          message = "services.fleet-status: at most 64 units in systemUnits and userUnits together.";
+        }
+        {
+          assertion = lib.length carriers <= 1 && (cfg.userUnits == [ ] || lib.length carriers == 1);
+          message = "services.fleet-status: userUnits needs exactly one ternHosts entry with readsUserUnits = true (and no more than one such entry).";
+        }
+        {
+          assertion = lib.all (
+            h:
+            builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,31}" h.user != null
+            && h.user != "root"
+            && (config.users.users.${h.user}.uid or null) != 0
+          ) (lib.attrValues cfg.ternHosts);
+          message = "services.fleet-status.ternHosts: a collector runs as a named account that is not root (no empty name, no numeric id, no account with uid 0).";
+        }
+      ];
+
+    users.groups.${group} = { };
+
+    # root:fleet-status 0750: only the sender (through the group) reads the fragments, and nothing can create
+    # files in it but systemd, which opens each collector's output before dropping privileges.
+    systemd.tmpfiles.rules = [ "d ${fragmentDir} 0750 root ${group} -" ];
+
+    systemd.services = {
+      fleet-status-wireguard = wireguardService;
+      fleet-status-send = sendService;
+    }
+    // lib.mapAttrs' (
+      id: host: lib.nameValuePair "fleet-status-tern-${id}" (ternService id host)
+    ) cfg.ternHosts;
+
+    systemd.timers.fleet-status = {
+      description = "Fleet status: report every 60 seconds";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "1min";
+        OnUnitActiveSec = "60s";
+        AccuracySec = "5s";
+        Unit = "fleet-status-send.service";
+      };
+    };
+  };
+}
