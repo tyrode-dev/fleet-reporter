@@ -45,8 +45,10 @@ if mode == "one-fails":
     import pathlib, time
     time.sleep(0.6)
     pathlib.Path(sys.argv[0] + ".finished").write_text("x")
-if mode != "noheader":
-    print("\\t".join([{private!r}, "PUB", "51820", "off"]))
+if mode == "emptycols":
+    print("\\t".join(["", "", "", ""]))
+elif mode != "noheader":
+    print("\\t".join([{private!r}, {public!r}, "51820", "off"]))
 for key, hs, rx, tx, ka in {peers!r}:
     print("\\t".join([key, "(none)", {endpoint!r}, {allowed!r}, str(hs), str(rx), str(tx), ka]))
 """
@@ -108,7 +110,13 @@ def wg_binary(d: Path, mode: str = "ok", peers=None) -> str:
     return script(
         d / "wg",
         WG_SCRIPT.format(
-            python=sys.executable, mode=mode, private=PRIVATE, peers=peers, endpoint=ENDPOINT, allowed=ALLOWED
+            python=sys.executable,
+            mode=mode,
+            private=PRIVATE,
+            public=key(201),
+            peers=peers,
+            endpoint=ENDPOINT,
+            allowed=ALLOWED,
         ),
     )
 
@@ -168,7 +176,7 @@ class Wireguard(unittest.TestCase):
         self.assertEqual(self.collect(peers=[])["interfaces"][0]["peers"], [])
 
     def test_empty_output_and_a_missing_interface_header_are_not_a_healthy_interface(self):
-        for mode in ("empty", "noheader"):
+        for mode in ("empty", "noheader", "emptycols"):
             with self.subTest(mode), support.tmpdir() as d:
                 cfg = wg_config(Path(d), wg_binary(Path(d), mode))
                 with self.assertRaises(collectors.Unavailable):
@@ -388,7 +396,13 @@ class Tern(unittest.TestCase):
         def claimed(i):
             i["clients"][1]["identity"]["hops"][0]["principal"] = "tern@" + dotted
 
-        for mutate in (window, sessions, claimed):
+        def punctuation(i):
+            i["sessions"][0]["name"] = "see " + v6 + "."
+            i["sessions"][1]["name"] = "(" + dotted + ")"
+            i["clients"][0]["window"] = dotted + ","
+            i["clients"][1]["identity"]["hops"][0]["principal"] = "tern@" + v6 + ";"
+
+        for mutate in (window, sessions, claimed, punctuation):
             with self.subTest(mutate.__name__):
                 out = self.hostile(mutate)
                 text = json.dumps(out)

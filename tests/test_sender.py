@@ -40,6 +40,7 @@ def load_machine(m: harness.Machine, doc: dict, *, carrier: str | None = None) -
     for h in doc["tern"]["hosts"]:
         names |= {c["peer"]["name"] for c in h["clients"] if c["peer"] and c["peer"]["source"] == "inventory"}
     m.inventory = sorted(names - {"unknown"})
+    m.wireguard_interfaces = [i["name"] for i in doc["wireguard"]["interfaces"]]
     states = {f"{u['id']}.service": harness.unit_state(u) for u in doc["services"]["units"] if u["scope"] == "system"}
     m.set_systemctl(states)
     m.fragment("wireguard.json", {"interfaces": doc["wireguard"]["interfaces"]})
@@ -144,6 +145,7 @@ class AssemblyAgainstFixtures(unittest.TestCase):
             }
             m.fragment("wireguard.json", frag)
             m.inventory = ["peer-1"]
+            m.wireguard_interfaces = ["wg-a"]
 
         self.run_fixture(
             "partial-wireguard-error", mode, tweak, expect_events=[("handoff", "unknown-peer-name", "wireguard")]
@@ -403,6 +405,75 @@ class Hostile(unittest.TestCase):
             self.expect("wireguard", "handoff", "invalid")
         finally:
             os.read = original
+
+    def wg_fragment(self, interface="wg-a", peer="peer-1"):
+        return {
+            "interfaces": [
+                {
+                    "name": interface,
+                    "peers": [{"name": peer, "lastHandshakeAgeS": 3, "keepalive": False, "rxBytes": 1, "txBytes": 2}],
+                }
+            ]
+        }
+
+    def test_an_interface_that_is_not_declared_is_refused(self):
+        self.m.fragment("wireguard.json", self.wg_fragment("wg-undeclared"))
+        self.expect("wireguard", "handoff", "invalid")
+
+    def test_an_address_shaped_interface_name_is_refused_even_when_declared(self):
+        for name in ("2001:db8::5", "192.0.2.7", "see-192.0.2.7."):
+            with self.subTest(name):
+                self.stub.requests.clear()
+                self.m.wireguard_interfaces = ["wg-a", name]
+                self.m.fragment("wireguard.json", self.wg_fragment(name))
+                self.expect("wireguard", "handoff", "invalid")
+
+    def test_an_address_shaped_peer_name_is_refused_even_when_it_is_in_the_inventory(self):
+        self.m.inventory = [*self.m.inventory, "192.0.2.9"]
+        self.m.fragment("wireguard.json", self.wg_fragment(peer="192.0.2.9"))
+        self.expect("wireguard", "handoff", "invalid")
+
+    def test_an_address_followed_by_punctuation_is_refused_in_every_label(self):
+        spellings = ("see 2001:db8::5.", "(192.0.2.7)", "addr=2001:db8::5;", "198.51.100.4,", "x:2001:db8::5!")
+        for text in spellings:
+            for where in ("session", "window", "peer", "version"):
+                with self.subTest(text=text, where=where):
+                    self.stub.requests.clear()
+                    bad = json.loads(json.dumps(self.host_fragment("host-a")))
+                    if where == "session":
+                        bad["sessions"][0]["name"] = text
+                    elif where == "window":
+                        bad["clients"][0]["window"] = text
+                    elif where == "peer":
+                        bad["clients"][0]["peer"] = {"name": text, "source": "claimed"}
+                    else:
+                        bad["version"] = text
+                    self.m.fragment("tern-host-a.json", bad)
+                    self.expect("tern.host-a", "handoff", "invalid")
+
+    def test_time_like_and_ordinary_labels_are_not_taken_for_addresses(self):
+        good = self.host_fragment("host-a")
+        good["sessions"][0]["name"] = "standup 10:30:45 notes"
+        good["version"] = "4.5.6"
+        self.m.fragment("tern-host-a.json", good)
+        code, lines = self.m.run(self.stub)
+        self.assertEqual((code, lines), (0, []))
+
+    def test_a_carrier_that_answers_without_its_units_is_refused(self):
+        self.m.fragment("tern-host-b.json", self.host_fragment("host-b"))  # no `units` key at all
+        body = self.expect("tern.host-b", "handoff", "invalid")
+        # The declared units are still listed, as unknown, because the carrier's fragment was refused.
+        self.assertEqual([u["active"] for u in body["services"]["units"] if u["scope"] == "user"], ["unknown"])
+
+    def test_the_transport_reserved_for_later_is_refused(self):
+        bad = self.host_fragment("host-a")
+        bad["clients"][0]["via"] = "fleet"
+        self.m.fragment("tern-host-a.json", bad)
+        self.expect("tern.host-a", "handoff", "invalid")
+
+    def test_a_huge_integer_is_malformed_content_not_a_crash(self):
+        self.m.fragment("wireguard.json", b'{"interfaces": 1' + b"9" * 5000 + b"}")
+        self.expect("wireguard", "handoff", "invalid")
 
     def test_a_missing_fragment_is_no_output(self):
         (self.m.fragments / "tern-host-b.json").unlink()

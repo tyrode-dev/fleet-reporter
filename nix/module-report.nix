@@ -165,6 +165,15 @@ in
     };
   };
   failedAssertions = failed on;
+  masks = {
+    placeholder = on.config.systemd.services.fleet-status-send.serviceConfig.InaccessiblePaths;
+    secretsKey =
+      (eval [
+        self.nixosModules.default
+        placeholder
+        { services.fleet-status.signingKeyFile = lib.mkForce "/run/secrets/fleet-status/key"; }
+      ]).config.systemd.services.fleet-status-send.serviceConfig.InaccessiblePaths;
+  };
   tmpfiles = lib.filter (lib.hasInfix "fleet-status") on.config.systemd.tmpfiles.rules;
   groups = lib.attrNames on.config.users.groups;
   diffEnabled = diffSets baseline on;
@@ -246,5 +255,26 @@ in
       };
     })
     (bad "bad-unit-name" { systemUnits = [ "not a unit" ]; })
+    (bad "unit-and-its-service-spelling" {
+      systemUnits = [
+        "example-a"
+        "example-a.service"
+      ];
+    })
+    (bad "user-unit-and-its-service-spelling" {
+      userUnits = [
+        "example-user-unit"
+        "example-user-unit.service"
+      ];
+    })
+    (bad "units-sharing-their-first-48-characters" {
+      systemUnits = [
+        "${lib.concatStrings (lib.replicate 48 "a")}-one"
+        "${lib.concatStrings (lib.replicate 48 "a")}-two"
+      ];
+    })
+    (bad "canonical-store-path-without-context" {
+      signingKeyFile = builtins.unsafeDiscardStringContext "${pkgs.hello}/share/key";
+    })
   ];
 }

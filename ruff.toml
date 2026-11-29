@@ -6,6 +6,6 @@ select = ["E", "F", "I", "B", "UP", "S"]
 
 [lint.per-file-ignores]
 # The tests put src/ on sys.path before importing the package.
-"tests/*" = ["S101", "S603", "S607", "S108", "E402", "I001", "E501"]
+"tests/*" = ["S101", "S603", "S607", "S108", "E402", "I001", "E501", "S311"]
 # The fixture notes are long sentences.
 "tools/make_fixtures.py" = ["E501"]

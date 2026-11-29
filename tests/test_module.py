@@ -76,6 +76,10 @@ class Options(unittest.TestCase):
             "empty-collector-user",
             "numeric-collector-user",
             "collector-user-with-uid-zero",
+            "unit-and-its-service-spelling",
+            "user-unit-and-its-service-spelling",
+            "units-sharing-their-first-48-characters",
+            "canonical-store-path-without-context",
         ):
             with self.subTest(name):
                 self.assertEqual(REPORT["refused"][name]["type"], "assertion")
@@ -158,7 +162,10 @@ class Units(unittest.TestCase):
         self.assertEqual(sc["LoadCredential"], "signing-key:/run/keys/example-signing-key")
         # A missing key file still starts the unit, so the sender can classify it; the key's directory is hidden.
         self.assertEqual(sc["SetCredential"], "signing-key:")
-        self.assertEqual(as_list(sc["InaccessiblePaths"]), ["/run/keys"])
+        # The key's directory, the top of its tree and the conventional secrets directory, each once, each ignored when absent.
+        self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/keys", "-/run/secrets"])
+        self.assertEqual(REPORT["masks"]["placeholder"], ["-/run/keys", "-/run/secrets"])
+        self.assertEqual(REPORT["masks"]["secretsKey"], ["-/run/secrets/fleet-status", "-/run/secrets"])
         for other in ("fleet-status-wireguard", "fleet-status-tern-host-a", "fleet-status-tern-host-b"):
             self.assertNotIn("SetCredential", UNITS[other]["serviceConfig"])
             self.assertNotIn("InaccessiblePaths", UNITS[other]["serviceConfig"])
@@ -234,6 +241,7 @@ class Configuration(unittest.TestCase):
         self.assertEqual(cfg["ternHosts"], ["host-a", "host-b"])
         self.assertEqual(cfg["systemUnits"], ["example-daemon.service", "example-web.service"])
         self.assertEqual(cfg["credential"], "signing-key")
+        self.assertEqual(cfg["wireguardInterfaces"], ["wg-a"])
         self.assertEqual((cfg["userUnits"], cfg["userUnitCarrier"]), (["example-user-unit.service"], "host-b"))
 
     def test_the_wireguard_unit_reads_the_keys_and_the_tern_units_the_addresses(self):

@@ -23,6 +23,10 @@ from .labels import safe_label, version_word, window_word
 
 CHILD_TIMEOUT_S = 5
 MAX_CHILD_BYTES = 1024 * 1024
+# The interface line of `wg show <interface> dump`: private key, public key, listen port, firewall mark.
+# A key is 44 base64 characters or `(none)`. Only the shape is tested; the values are never kept.
+_KEY = r"[A-Za-z0-9+/]{43}=|\(none\)"
+HEADER_SHAPE = tuple(re.compile(p) for p in (_KEY, _KEY, r"[0-9]{1,5}", r"off|0x[0-9a-fA-F]{1,8}"))
 CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]{1,48})")
 
 
@@ -49,8 +53,13 @@ async def wireguard(cfg: WireguardConfig, now: float) -> dict[str, Any]:
         # The first line is the interface itself and carries its private key: it is dropped before anything else is
         # read. Only its shape is checked (private key, public key, port, firewall mark), and no field is kept.
         header, newline, rest = text.partition("\n")
-        shaped = bool(newline) and len(header.split("\t")) == 4
-        del text, header
+        columns = header.split("\t")
+        shaped = (
+            bool(newline)
+            and len(columns) == 4
+            and all(p.fullmatch(c) for p, c in zip(HEADER_SHAPE, columns, strict=True))
+        )
+        del text, header, columns
         if not shaped:
             raise Unavailable
         out = []

@@ -8,8 +8,10 @@ from the closed lists); the sender exits non-zero only when it could not deliver
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Callable
@@ -22,7 +24,6 @@ from .children import run_child
 from .config import SenderConfig
 from .events import TerminalEvents
 from .fragments import STALE_AFTER_S, FragmentError, read_fragment
-from .labels import looks_like_address
 from .signing import SignError, sign, signed_bytes
 
 SEND_TIMEOUT_S = 10
@@ -90,6 +91,13 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
         raise FragmentError("handoff", "invalid")
     allowed = cfg.inventory_names | {"unknown"}
     if kind == "wireguard":
+        declared_interfaces = set(cfg.wireguard_interfaces)
+        names = [i["name"] for i in data["interfaces"]]
+        names += [p["name"] for i in data["interfaces"] for p in i["peers"]]
+        if any(_address_shaped(name) for name in names):
+            raise FragmentError("handoff", "invalid")
+        if any(i["name"] not in declared_interfaces for i in data["interfaces"]):
+            raise FragmentError("handoff", "invalid")
         for interface in data["interfaces"]:
             if any(peer["name"] not in allowed for peer in interface["peers"]):
                 raise FragmentError("handoff", "unknown-peer-name")
@@ -101,9 +109,15 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
         declared = [units.unit_id(n) for n in cfg.user_units]
         if host_id != cfg.user_unit_carrier or [u["id"] for u in data["units"]] != declared:
             raise FragmentError("handoff", "invalid")
-    if any(looks_like_address(label) for label in _labels(data)):
+    elif cfg.user_units and host_id == cfg.user_unit_carrier:
+        # A carrier that answered must carry the units it is declared to read (its failure is `unknown` rows, sent
+        # as such by the collector, never an omission).
+        raise FragmentError("handoff", "invalid")
+    if any(_address_shaped(label) for label in _labels(data)):
         raise FragmentError("handoff", "invalid")
     for client in data["clients"]:
+        if client["via"] == "fleet":
+            raise FragmentError("handoff", "invalid")  # reserved for later: this reporter never emits it
         peer = client["peer"]
         if peer is None:
             continue
@@ -112,6 +126,25 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
                 raise FragmentError("handoff", "invalid")
         elif peer["name"] not in allowed:
             raise FragmentError("handoff", "unknown-peer-name")
+
+
+_ADDRESS_CHARS = re.compile(r"[^0-9A-Fa-f:.]+")
+
+
+def _address_shaped(text: str) -> bool:
+    """The sender's own test for an address inside a label (it does not rely on the collector's).
+
+    Every stretch of characters an address can contain is tried, longest piece first, at every position.
+    """
+    for run in _ADDRESS_CHARS.split(text):
+        for size in range(len(run), 1, -1):
+            for start in range(len(run) - size + 1):
+                try:
+                    ipaddress.ip_address(run[start : start + size])
+                except ValueError:
+                    continue
+                return True
+    return False
 
 
 def _labels(host: dict[str, Any]) -> list[str]:

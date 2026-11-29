@@ -52,6 +52,8 @@ BARE_PRIVATE_KEY = re.compile(
 HASH_TOKEN = re.compile(r"sha(?:256|512)-[A-Za-z0-9+/=]+")
 IPV4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
 IPV6 = re.compile(r"(?<![0-9A-Za-z:.])[0-9A-Fa-f:.]{3,}(?![0-9A-Za-z:])")
+#: The unspecified IPv6 address (two colons), only when it stands alone: not a slice, not part of a longer token.
+IPV6_UNSPECIFIED = re.compile(r"(?<![\w:.\[\]-])" + ":" * 2 + r"(?![\w:.\[\]-])")
 MAC = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
 HOME = re.compile(r"/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")
 URL_HOST = re.compile(r"https?://(?:[^/\s@\"'<>]*@)?([A-Za-z0-9.-]+)")
@@ -123,6 +125,8 @@ def scan_text(text: str, exempt_keys: frozenset[str] = frozenset()) -> Iterator[
                 continue
             if address6 not in DOC_V6:
                 yield number, "address-outside-documentation-range"
+        if IPV6_UNSPECIFIED.search(line):
+            yield number, "address-outside-documentation-range"
         if MAC.search(line):
             yield number, "mac-address"
         if HOME.search(line):

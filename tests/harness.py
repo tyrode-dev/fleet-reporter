@@ -64,6 +64,7 @@ class Machine:
         self.system_units: list[str] = []
         self.user_units: list[str] = []
         self.carrier: str | None = None
+        self.wireguard_interfaces: list[str] = ["wg-a", "wg-b"]
         self.endpoint = "https://localhost:1/api/fleet-status/ingest"
         self.host = "machine-1"
         self.key_id = "collector-1"
@@ -94,6 +95,7 @@ class Machine:
                 "sessionNames": self.session_names,
                 "fragmentDir": str(self.fragments),
                 "inventoryNames": self.inventory,
+                "wireguardInterfaces": self.wireguard_interfaces,
                 "ternHosts": list(self.tern_hosts),
                 "systemUnits": self.system_units,
                 "userUnits": self.user_units,

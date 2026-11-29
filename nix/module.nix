@@ -38,6 +38,26 @@ let
 
   # The directory that holds the signing key: masked from the sender, which receives the key as a credential.
   keyDir = builtins.dirOf cfg.signingKeyFile;
+  # The first two components of the key's path (`/run/secrets/fleet/key` is under `/run/secrets`), and the
+  # conventional secrets directory, are masked as well, without repeats.
+  keyTop =
+    "/"
+    + lib.concatStringsSep "/" (
+      lib.take 2 (lib.splitString "/" (lib.removePrefix "/" cfg.signingKeyFile))
+    );
+  maskedPaths = lib.unique [
+    keyDir
+    keyTop
+    "/run/secrets"
+  ];
+
+  # The id a unit gets in the snapshot: its name without `.service`, normalised to the label set and cut to 48.
+  emittedId =
+    name:
+    builtins.substring 0 48 (
+      builtins.replaceStrings [ "\\" ] [ "_" ] (lib.removeSuffix ".service" name)
+    );
+  hasRepeats = ids: lib.length ids != lib.length (lib.unique ids);
 
   fragmentDir = "/run/fleet-status";
   keyDirsTheSenderNeeds = [
@@ -66,6 +86,7 @@ let
     fragmentDir = fragmentDir;
     # Names only. The keys and addresses of the peer table are read by the units that need them.
     inventoryNames = peerNames;
+    wireguardInterfaces = allInterfaces;
     ternHosts = lib.attrNames cfg.ternHosts;
     systemUnits = cfg.systemUnits;
     userUnits = cfg.userUnits;
@@ -190,9 +211,11 @@ let
       # (an empty file is refused). LoadCredential takes priority over SetCredential (systemd.exec). Confirmed by the
       # by-hand run of this unit with a missing key (README, "Waiting for the owner").
       SetCredential = "signing-key:";
-      # [spec] The directory that holds the key, and its siblings, are not visible to the sender; only the credential
-      # the manager hands over is. [owner] Confirmed by the by-hand run (README, "Waiting for the owner").
-      InaccessiblePaths = [ keyDir ];
+      # [spec] The directory that holds the key, the top of the tree it sits in, and the conventional secrets
+      # directory are not visible to the sender; only the credential the manager hands over is. The leading `-`
+      # ignores a path that does not exist, so an absent directory cannot fail namespace setup before the program
+      # reports a missing key. [owner] Confirmed by the owner's run (README, "Waiting for the owner").
+      InaccessiblePaths = map (p: "-${p}") maskedPaths;
       # [spec] No AF_NETLINK: the sender holds no capability and has no business with interfaces. [owner] Name
       # resolution of the real endpoint under this filter is exercised by the by-hand run of this unit (README, "Waiting for the owner").
       RestrictAddressFamilies = [
@@ -452,6 +475,11 @@ in
         {
           assertion = !(lib.elem "unknown" peerNames);
           message = "services.fleet-status.peerTable: the name `unknown` is reserved for keys the table does not list.";
+        }
+        {
+          assertion =
+            !(hasRepeats (map emittedId cfg.systemUnits)) && !(hasRepeats (map emittedId cfg.userUnits));
+          message = "services.fleet-status: two units in systemUnits (or in userUnits) become the same id in the snapshot (a name and its `.service` spelling, or names that share their first 48 characters).";
         }
         {
           assertion = lib.length cfg.systemUnits + lib.length cfg.userUnits <= 64;

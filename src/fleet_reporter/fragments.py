@@ -66,7 +66,9 @@ def read_fragment(directory_fd: int, name: str) -> Fragment:
             raise FragmentError("collect", "no-output")
         after = os.fstat(fd)
         # A fragment rewritten while it was read is neither the old nor the new content.
-        if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns) or len(raw) != info.st_size:
+        # The change time catches a same-size rewrite that put the modification time back.
+        before_state = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != before_state or len(raw) != info.st_size:
             raise FragmentError("handoff", "invalid")
         return Fragment(raw, after.st_mtime)
     except OSError:

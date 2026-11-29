@@ -30,6 +30,7 @@ class SenderConfig:
     session_names: str
     fragment_dir: str
     inventory_names: frozenset[str]
+    wireguard_interfaces: tuple[str, ...]
     tern_hosts: tuple[str, ...]
     system_units: tuple[str, ...]
     user_units: tuple[str, ...]
@@ -50,6 +51,7 @@ class SenderConfig:
                 "sessionNames",
                 "fragmentDir",
                 "inventoryNames",
+                "wireguardInterfaces",
                 "ternHosts",
                 "systemUnits",
                 "userUnits",
@@ -69,6 +71,7 @@ class SenderConfig:
             session_names=d["sessionNames"],
             fragment_dir=d["fragmentDir"],
             inventory_names=frozenset(d["inventoryNames"]),
+            wireguard_interfaces=tuple(d["wireguardInterfaces"]),
             tern_hosts=tuple(d["ternHosts"]),
             system_units=tuple(d["systemUnits"]),
             user_units=tuple(d["userUnits"]),

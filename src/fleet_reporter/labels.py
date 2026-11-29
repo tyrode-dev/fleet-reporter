@@ -11,21 +11,25 @@ from typing import Any
 
 from .format import normalise_label
 
-DOTTED_QUAD = re.compile(r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
-COLON_TOKEN = re.compile(r"[0-9A-Fa-f:.]{2,}")
+ADDRESS_CHARS = re.compile(r"[0-9A-Fa-f:.]+")
 WINDOW_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,23}")
 
 
 def looks_like_address(text: str) -> bool:
-    if DOTTED_QUAD.search(text):
-        return True
-    for token in COLON_TOKEN.findall(text):
-        try:
-            ipaddress.ip_address(token)
-        except ValueError:
-            continue
-        return True
+    """Whether any part of `text` reads as an IPv4 or IPv6 address, whatever punctuation surrounds it.
+
+    Every stretch of address characters is tried at every start and length, so `see 2001:db8::5.` and
+    `(192.0.2.7)` are found as well as a bare address.
+    """
+    for run in ADDRESS_CHARS.findall(text):
+        for start in range(len(run)):
+            for end in range(start + 2, len(run) + 1):
+                try:
+                    ipaddress.ip_address(run[start:end])
+                except ValueError:
+                    continue
+                return True
     return False
 
 

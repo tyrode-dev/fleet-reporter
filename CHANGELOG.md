@@ -13,6 +13,11 @@ The module, the units, the sender and the checks: see `README.md`.
 - Values taken from a daemon's answer are reduced field by field: a window is a lower-case word or `other`, a version a version-shaped token or `unknown`, names must be strings, and a label that looks like an address is replaced by the collector and refused by the sender.
 - A fragment rewritten while it is read is refused; a WireGuard dump without an interface header is not a healthy interface with no peers; interface reads are joined before a collector answers.
 - The module refuses a collector account that is empty, numeric, root or has uid 0, and a signing key path that is not canonical, has string context, or sits in a directory the sender needs; the key's directory is made inaccessible to the sender, and an empty `SetCredential=` default lets a missing key be reported as `sign/key-missing`.
+- The sender checks a tunnel fragment's interface names against the declared interfaces and refuses address-shaped interface and peer names; it has its own test for an address inside a label (the collector's filter is a second, separate one) that finds an address whatever punctuation surrounds it, and the two are tested to agree.
+- A carrier that answers without the `units` it is declared to read is refused (a failed carrier still yields `unknown` rows), and the transport value reserved for later (`fleet`) is refused in fragments.
+- A fragment's change time is compared as well as its size and modification time; a tunnel dump whose interface line is not shaped like one (four empty columns) is not a healthy interface.
+- The sender unit masks the key's directory, the top of its tree and `/run/secrets`, each once and ignored when absent; two units with the same emitted id are refused at evaluation.
+- The scan recognises the unspecified IPv6 address standing alone.
 
 ## format-v1-rev3
 
