@@ -19,7 +19,7 @@ from . import units
 from .children import ChildResult, run_child
 from .config import TernConfig, WireguardConfig
 from .format import LIMITS
-from .labels import looks_like_endpoint, safe_label, version_word, window_word
+from .labels import looks_like_endpoint, over_budget, safe_label, version_word, window_word
 
 CHILD_TIMEOUT_S = 5
 MAX_CHILD_BYTES = 1024 * 1024
@@ -122,7 +122,8 @@ def _client(client: Any, cfg: TernConfig) -> dict[str, Any] | None:
         if claimed:
             # A principal that is itself a host and a port (`user@host:443`) is not a device label: the whole
             # label is reduced, not just the part before the port (which would send the host).
-            name = "_" if looks_like_endpoint(principal) else safe_label(claimed["name"])
+            reduced = over_budget(principal) or looks_like_endpoint(principal)
+            name = "_" if reduced else safe_label(claimed["name"])
             peer = {"name": name, "source": "claimed"}
     return {
         "kind": client["kind"],

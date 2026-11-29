@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import time
 import subprocess
 import sys
 import unittest
@@ -442,6 +443,14 @@ class Tern(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(principal(text), {"name": "_", "source": "claimed"})
                 self.assertNotIn("node", json.dumps(principal(text)))
+        # A principal longer than the inspection budget is reduced whole, its colon wherever it lies.
+        for text in ("tern@" + "a" * 300, "tern@" + "a" * 250 + ":443", "tern@" + "a" * 40 + "." * 5000 + ":443"):
+            with self.subTest(length=len(text)):
+                self.assertEqual(principal(text), {"name": "_", "source": "claimed"})
+        # The check on the claimed path is bounded work: a long principal of plain text does not cost more than a short one.
+        started = time.monotonic()
+        principal("tern@" + "a" * 65536)
+        self.assertLess(time.monotonic() - started, 1.0)
         # A device label that is not an endpoint is kept.
         self.assertEqual(principal("tern@phone-x"), {"name": "phone-x", "source": "claimed"})
         self.assertEqual(principal("tern@phone-x:9"), {"name": "phone-x", "source": "claimed"})

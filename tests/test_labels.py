@@ -191,6 +191,29 @@ class Overlapping(unittest.TestCase):
         text = "h" * 47 + "x:443"
         self.assertEqual(labels.safe_label(text), "_")
 
+    def test_an_endpoint_whose_colon_lies_beyond_the_inspection_budget_is_not_emitted(self):
+        host = ".".join(["a" * 61] * 4)[:253]  # a valid DNS name of 253 characters
+        for text in (
+            host + ":25",
+            host + ":443",
+            "p" * 250 + "." + host[:10] + ":443",
+            "z" * 300 + ":443",
+            host + " " * 40 + ":443",
+        ):
+            with self.subTest(length=len(text)):
+                self.assertEqual(labels.safe_label(text), "_")
+                self.assertTrue(labels.over_budget(text) or labels.looks_like_endpoint(text))
+
+    def test_the_endpoint_scan_is_linear_and_the_budget_bounds_the_rest(self):
+        # Work is counted by time on inputs that doubled the cost of the former overlapping-repetition pattern.
+        for size in (512, 1024, 65536):
+            text = "a" * size
+            started = time.monotonic()
+            labels.looks_like_endpoint(text)
+            labels.looks_like_endpoint(text + ".b" * size)
+            labels.safe_label(text + ":443")
+            self.assertLess(time.monotonic() - started, 1.0, size)
+
     def test_a_long_run_is_bounded(self):
         started = time.monotonic()
         labels.safe_label("a" * 200000)
