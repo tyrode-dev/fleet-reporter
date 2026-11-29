@@ -16,7 +16,9 @@ ADDRESS_CHARS = re.compile(r"[0-9A-Fa-f:.]+")
 #: A host and a port: a host made of letters, digits, dots and hyphens that contains a letter (so a time such as
 #: `10:30` or a ratio is not one), a colon with nothing between, and a port of two to five digits, 10 to 65535.
 #: The host may have any number of labels, so `localhost:443` counts as well as `db.example.test:8080`.
-ENDPOINT = re.compile(r"(?<![A-Za-z0-9.-])(?=[A-Za-z0-9.-]*[A-Za-z])[A-Za-z0-9.-]+:([1-9][0-9]{1,4})(?![0-9A-Za-z])")
+#: The match is zero-width (a lookahead at every start of a host), so a candidate that is rejected, such as an
+#: out-of-range port, never hides one that overlaps it (`x:70000.b:80` holds the host `70000.b` and port 80).
+ENDPOINT = re.compile(r"(?<![A-Za-z0-9.-])(?=[A-Za-z0-9.-]*[A-Za-z][A-Za-z0-9.-]*:([1-9][0-9]{1,4})(?![0-9A-Za-z]))")
 WINDOW_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,23}")
 
@@ -29,7 +31,7 @@ def looks_like_address(text: str) -> bool:
     """
     for run in ADDRESS_CHARS.findall(text):
         for start in range(len(run)):
-            for end in range(start + 2, len(run) + 1):
+            for end in range(start + 2, min(len(run), start + 46) + 1):  # an address is at most 45 characters
                 try:
                     ipaddress.ip_address(run[start:end])
                 except ValueError:
@@ -48,7 +50,10 @@ def safe_label(value: Any) -> str:
     if not isinstance(value, str):
         return "_"
     label = normalise_label(value)
-    return "_" if looks_like_address(label) or looks_like_endpoint(label) else label
+    # The whole value is examined as well as the label cut to 48 characters: a port after the cut must still count.
+    shaped = looks_like_address(label) or looks_like_endpoint(label)
+    head = value[:256]  # bounded: a daemon string can be long, and what follows is quadratic in the run length
+    return "_" if shaped or looks_like_address(head) or looks_like_endpoint(head) else label
 
 
 def window_word(value: Any) -> str:

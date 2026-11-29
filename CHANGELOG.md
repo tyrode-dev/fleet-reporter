@@ -5,6 +5,7 @@ The snapshot format is versioned (`socle.fleet-status/v1`). A change that a rece
 ## Unreleased
 
 - A host and a port (`localhost:443`, `db.example.test:8080`: a host with at least one letter, any number of labels, a colon directly followed by two to five digits from 10 to 65535) is treated like an address in a label: the collector reduces it to `_` and the sender, with its own separate test, refuses a fragment that carries one. A colon and digits in another form (`10:30:45`, `Note: 443`, `key:value`, `x:5`) is kept. The format and its fixtures are unchanged.
+- Every colon is examined for a host and a port (overlapping candidates such as `x:70000.b:80` are no longer missed), the whole string is examined before the cut to 48 characters, and a claimed principal that is a host and a port is reduced whole. The module refuses a peer name with a colon or an IPv4 address at evaluation. The README states that the rule is the reporter's own.
 
 The module, the units, the sender and the checks: see `README.md`.
 
