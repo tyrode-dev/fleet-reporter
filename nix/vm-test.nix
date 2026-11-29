@@ -79,6 +79,34 @@ let
   units = "${declared.config.system.build.toplevel}/etc/systemd/system";
   tools = "${self}/tools";
   owner = "${pkgs.python3}/bin/python3 -B ${tools}/owner_run.py";
+
+  # What a person at a terminal does: the program gets a pseudo-terminal as its controlling terminal and its three
+  # standard streams; this machine's host name is typed once the prompt has appeared. Everything the program prints
+  # goes to the file named first.
+  terminal = pkgs.writeText "at-a-terminal.py" ''
+    import os, pty, socket, sys
+
+    out_path, argv = sys.argv[1], sys.argv[2:]
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm"
+        os.execv(argv[0], argv)
+    seen, typed = b"", False
+    with open(out_path, "wb", buffering=0) as out:
+        while True:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            out.write(data)
+            seen += data
+            if not typed and b"host name to start" in seen:
+                os.write(fd, socket.gethostname().encode() + b"\n")
+                typed = True
+    sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "fleet-reporter-owner-procedure";
@@ -120,19 +148,41 @@ pkgs.testers.runNixOSTest {
       };
       networking.hosts."192.0.2.50" = [ "admin.example.test" ];
       systemd.tmpfiles.rules = [ "d /run/secrets/fleet-status 0700 root root -" ];
-      virtualisation.memorySize = 1024;
+      virtualisation.memorySize = 2048;
+      virtualisation.cores = 2;
     };
 
   testScript = ''
-    import re
+    import shlex
+
+    # The procedure's own process (not the shells and `script` around it): its command line starts with the interpreter.
+    running = "'^/nix/store/[^ ]*python3[^ ]* -B /nix/store/[^ ]*owner_run.py'"
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("wireguard-wg-a.service")
     machine.wait_until_succeeds("systemctl --user --machine=tern-b@ is-active example-user-unit.service")
 
     def run_as_person(command, out):
-        # A pseudo-terminal, standard input typed with this machine's host name: what a person at a terminal does.
-        return f"echo \"$(hostname)\" | script -qec '{command}' /dev/null > {out} 2>&1"
+        return f"${pkgs.python3}/bin/python3 -B ${terminal} {out} {command}"
+
+    def passes(command, out):
+        status, _ = machine.execute(run_as_person(command, out))
+        text = machine.succeed(f"cat {out}")
+        if status != 0:
+            print(machine.execute("journalctl -b --no-pager | grep -i 'by-hand' | tail -60")[1])
+        assert status == 0, text  # the procedure prints fixed codes only, so this is safe to show
+        return text
+
+    def in_background(command, out, unit):
+        # Started as a transient service (no terminal of its own): `script` gives the procedure its pseudo-terminal.
+        machine.succeed("systemd-run --unit=" + unit + " --collect sh -c " + shlex.quote(run_as_person(command, out)))
+
+    def wait_for(condition, out):
+        try:
+            machine.wait_until_succeeds(condition, timeout=180)
+        except Exception:
+            print(machine.execute(f"cat {out}")[1])  # fixed codes only
+            raise
 
     def nothing_left():
         machine.fail("test -e /run/fleet-status")
@@ -142,30 +192,28 @@ pkgs.testers.runNixOSTest {
         machine.fail("systemctl list-units --all --plain --no-legend 'fleet-status-*-by-hand.service' | grep -q .")
 
     # 1. The whole procedure, to its passing verdict.
-    machine.succeed(run_as_person("${owner} --units-dir ${units}", "/tmp/run1"))
-    out = machine.succeed("cat /tmp/run1")
+    out = passes("${owner} --units-dir ${units}", "/tmp/run1")
     assert "RESULT: PASSED" in out, out
     assert "LEFT BEHIND: none" in out, out
     nothing_left()
 
     # 2. A run that is terminated with a signal that can be caught unwinds and cleans up.
-    machine.execute("(" + run_as_person("${owner} --units-dir ${units}", "/tmp/run2") + ") &")
-    machine.wait_until_succeeds("test -f /run/fleet-status-owner-run/private/record.json")
-    machine.wait_until_succeeds("test -d /run/fleet-status")
-    machine.succeed("pkill -TERM -f 'owner_run.py --units-dir'")
-    machine.wait_until_fails("pgrep -f 'owner_run.py --units-dir'")
+    in_background("${owner} --units-dir ${units}", "/tmp/run2", "owner-run-2")
+    wait_for("test -f /run/fleet-status-owner-run/private/record.json", "/tmp/run2")
+    wait_for("test -d /run/fleet-status", "/tmp/run2")
+    machine.succeed("pkill -TERM -f " + running + "")
+    machine.wait_until_fails("pgrep -f " + running, timeout=120)
     nothing_left()
     assert "RESULT: INTERRUPTED" in machine.succeed("cat /tmp/run2")
 
     # 3. A run that is killed with a signal that cannot be caught leaves its record, and --recover removes exactly that.
-    machine.execute("(" + run_as_person("${owner} --units-dir ${units}", "/tmp/run3") + ") &")
-    machine.wait_until_succeeds("test -f /run/fleet-status-owner-run/private/record.json")
-    machine.wait_until_succeeds("test -d /run/fleet-status")
-    machine.succeed("pkill -KILL -f 'owner_run.py --units-dir'")
-    machine.wait_until_fails("pgrep -f 'owner_run.py --units-dir'")
+    in_background("${owner} --units-dir ${units}", "/tmp/run3", "owner-run-3")
+    wait_for("test -f /run/fleet-status-owner-run/private/record.json", "/tmp/run3")
+    wait_for("test -d /run/fleet-status", "/tmp/run3")
+    machine.succeed("pkill -KILL -f " + running + "")
+    machine.wait_until_fails("pgrep -f " + running, timeout=120)
     machine.succeed("test -d /run/fleet-status")
-    machine.succeed(run_as_person("${owner} --recover", "/tmp/run4"))
-    out = machine.succeed("cat /tmp/run4")
+    out = passes("${owner} --recover", "/tmp/run4")
     assert "LEFT BEHIND: none" in out, out
     nothing_left()
   '';

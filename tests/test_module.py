@@ -186,6 +186,7 @@ class Units(unittest.TestCase):
         self.assertTrue(collectors <= set(unit["after"]))
 
     def test_the_tern_collectors_run_as_their_own_account_with_no_network_and_no_capability(self):
+        # host-b only reads user units (no readsHome): the user manager socket is under /run/user, which ProtectHome=true hides.
         for name, user, home in (("host-a", "example-tern", True), ("host-b", "example-user", "read-only")):
             unit = UNITS[f"fleet-status-tern-{name}"]
             sc = unit["serviceConfig"]

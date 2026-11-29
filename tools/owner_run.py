@@ -397,7 +397,10 @@ class State:
         os.mkdir(self.private, 0o700)
         os.mkdir(self.handoff, 0o700)
         self.save()
-        os.chmod(self.handoff, 0o755)  # noqa: S103 - the unit's dynamic user must traverse it; holds nothing secret
+        # A unit's dynamic user must reach the handoff files: the state directory can be searched (not listed) and the
+        # handoff directory read; the private directory (record, inventory, key) stays 0700 and root's.
+        os.chmod(self.handoff, 0o755)  # noqa: S103 - holds nothing secret
+        os.chmod(self.base, 0o711)  # noqa: S103 - search only
 
     def save(self) -> None:
         target = self.private / "record.json"

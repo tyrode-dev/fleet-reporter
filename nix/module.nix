@@ -187,8 +187,10 @@ let
           # [spike] tern inspect worked as the daemon's own account and as the primary user with no IP network.
           IPAddressDeny = "any";
           RestrictAddressFamilies = [ "AF_UNIX" ];
-          # [spec] the Tern binary of a host may live under the home profile, which must stay readable.
-          ProtectHome = if host.readsHome then "read-only" else true;
+          # [spec] the Tern binary of a host may live under the home profile, which must stay readable. [test] The user
+          # manager's socket is under /run/user, which ProtectHome=true hides as well: the unit that reads user units
+          # needs it read-only (shown by the virtual-machine test, where `systemctl --user` failed with ProtectHome=true).
+          ProtectHome = if host.readsHome || host.readsUserUnits then "read-only" else true;
         };
     };
 
@@ -354,7 +356,7 @@ in
             readsUserUnits = mkOption {
               type = types.bool;
               default = false;
-              description = "This collector also reports `userUnits` (it runs as the account whose user manager owns them). At most one host.";
+              description = "This collector also reports `userUnits` (it runs as the account whose user manager owns them). At most one host. Its unit sees /home and /run/user read-only, because the user manager's socket is under /run/user.";
             };
           };
         }

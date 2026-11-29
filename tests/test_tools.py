@@ -1559,6 +1559,9 @@ class Procedure(unittest.TestCase):
         self.assertEqual((data["group"]["created"], data["group"]["gid"]), (True, 4242))
         self.assertEqual(stat.S_IMODE((self.state_dir / "private" / "record.json").stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((self.state_dir / "private").stat().st_mode), 0o700)
+        # A unit's dynamic user must reach the handoff files through the state directory, and nothing else in it.
+        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o711)
+        self.assertEqual(stat.S_IMODE((self.state_dir / "handoff").stat().st_mode), 0o755)
         owner_run.release(system, state)
 
     def abandoned(self, group=True):

@@ -52,7 +52,6 @@ let
         host-b = {
           user = "example-user";
           binary = "/opt/example/tern-b";
-          readsHome = true;
           readsUserUnits = true;
           environment.XDG_RUNTIME_DIR = "/run/user/1000";
         };
