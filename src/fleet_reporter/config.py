@@ -34,7 +34,6 @@ class SenderConfig:
     tern_hosts: tuple[str, ...]
     system_units: tuple[str, ...]
     user_units: tuple[str, ...]
-    user_unit_carrier: str | None
     credential: str
     systemctl: str
     openssl: str
@@ -58,7 +57,6 @@ class SenderConfig:
                 "ternHosts",
                 "systemUnits",
                 "userUnits",
-                "userUnitCarrier",
                 "credential",
                 "systemctl",
                 "openssl",
@@ -82,7 +80,6 @@ class SenderConfig:
             tern_hosts=tuple(d["ternHosts"]),
             system_units=tuple(d["systemUnits"]),
             user_units=tuple(d["userUnits"]),
-            user_unit_carrier=d["userUnitCarrier"],
             credential=d["credential"],
             systemctl=d["systemctl"],
             openssl=d["openssl"],
@@ -156,18 +153,29 @@ class TernConfig:
     session_names: str
     #: overlay address -> peer name. Read by this unit only; never emitted.
     overlay: dict[str, str]
-    user_units: tuple[str, ...]
-    systemctl: str
 
     @classmethod
     def load(cls, path: str) -> TernConfig:
-        d = _load(path, ("binary", "sessionNames", "overlay", "userUnits", "systemctl"))
+        d = _load(path, ("binary", "sessionNames", "overlay"))
         if d["sessionNames"] not in ("counts-only", "names"):
             raise ConfigError("sessionNames")
         return cls(
             binary=d["binary"],
             session_names=d["sessionNames"],
             overlay=dict(d["overlay"]),
-            user_units=tuple(d["userUnits"]),
-            systemctl=d["systemctl"],
         )
+
+
+@dataclass(frozen=True)
+class UserUnitsConfig:
+    """The unit that reads user units runs only this repository's code and `systemctl --user show`."""
+
+    systemctl: str
+    user_units: tuple[str, ...]
+
+    @classmethod
+    def load(cls, path: str) -> UserUnitsConfig:
+        d = _load(path, ("systemctl", "userUnits"))
+        if not isinstance(d["userUnits"], list) or not all(isinstance(u, str) for u in d["userUnits"]):
+            raise ConfigError("userUnits")
+        return cls(systemctl=d["systemctl"], user_units=tuple(d["userUnits"]))

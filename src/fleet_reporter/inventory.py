@@ -12,6 +12,10 @@ import re
 KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
 INTERFACE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,14}")
 HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+SCOPE_RE = re.compile(r"[A-Za-z0-9._-]{1,15}")
+#: What a label can carry: the collector replaces every other character with `_`.
+LABEL_OTHER = re.compile(r"[^A-Za-z0-9 ._:@+-]")
+MAX_LABEL = 48
 NONE = "(none)"
 
 
@@ -26,8 +30,8 @@ class InventoryError(Exception):
 def _rows(text: str, columns: int, code: str) -> list[list[str]]:
     rows = []
     for line in text.splitlines():
-        if not line.strip():
-            continue
+        if not line:
+            continue  # only a truly empty line; a line of blanks is not a row of the grammar
         parts = line.split("\t")
         if len(parts) != columns or not INTERFACE_RE.fullmatch(parts[0]):
             raise InventoryError(code)
@@ -64,16 +68,27 @@ def _host_port(value: str) -> tuple[str, int]:
         if not bracket or not rest.startswith(":"):
             raise InventoryError("endpoints")
         port = rest[1:]
+        # `wg` prints a link-local peer with its interface (the address, `%`, the interface's name): the scope is not
+        # part of the address.
+        address, percent, scope = host.partition("%")
+        if percent and not SCOPE_RE.fullmatch(scope):
+            raise InventoryError("endpoints")
         try:
-            ipaddress.IPv6Address(host)
+            ipaddress.IPv6Address(address)
         except ValueError:
             raise InventoryError("endpoints") from None
+        host = address
     else:
         host, colon, port = value.rpartition(":")
         if not colon or "[" in host or "]" in host or ":" in host:
             raise InventoryError("endpoints")
         if not HOST_RE.fullmatch(host):
             raise InventoryError("endpoints")
+        if re.fullmatch(r"[0-9.]+", host):
+            try:
+                ipaddress.IPv4Address(host)  # a host of digits and dots is an address, and must be a whole one
+            except ValueError:
+                raise InventoryError("endpoints") from None
     if not (port.isascii() and port.isdigit() and port == str(int(port)) and 1 <= int(port) <= 65535):
         raise InventoryError("endpoints")
     return host, int(port)
@@ -101,7 +116,7 @@ def parse_allowed_ips(text: str) -> list[str]:
             continue
         for item in ranges.split(" "):
             address, slash, prefix = item.partition("/")
-            if not slash or not prefix.isascii() or not prefix.isdigit():
+            if not slash or not prefix.isascii() or not prefix.isdigit() or prefix != str(int(prefix)):
                 raise InventoryError("allowed-ips")
             try:
                 network = ipaddress.ip_network(f"{address}/{prefix}", strict=False)
@@ -112,7 +127,7 @@ def parse_allowed_ips(text: str) -> list[str]:
 
 
 def spellings(address: str) -> list[str]:
-    """The ways an address can be written: as given, compressed and exploded."""
+    """The ways an address can be written: as given, compressed and exploded. Never raises."""
     try:
         parsed = ipaddress.ip_address(address)
     except ValueError:
@@ -120,9 +135,19 @@ def spellings(address: str) -> list[str]:
     return list(dict.fromkeys([address, str(parsed), parsed.exploded]))
 
 
+def label_forms(needle: str) -> list[str]:
+    """What a label made from `needle` can look like: as it is, normalised the way the collector does it (every
+    character a label cannot carry becomes `_`, `/` and `=` of a key among them), and cut to the label's length."""
+    normalised = LABEL_OTHER.sub("_", needle)
+    return list(dict.fromkeys([needle, normalised, normalised[:MAX_LABEL], needle[:MAX_LABEL]]))
+
+
 def key_needles(key: str) -> list[str]:
-    """A key without its padding: a label cannot carry `=`, and the rest of the key is the secret-shaped part."""
-    return [key.removesuffix("=")]
+    """A key with and without its padding, each in the forms a label can give it."""
+    forms: list[str] = []
+    for text in (key, key.removesuffix("=")):
+        forms += label_forms(text)
+    return list(dict.fromkeys(forms))
 
 
 def address_needles(address: str) -> list[str]:

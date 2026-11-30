@@ -203,15 +203,20 @@ in
   rehearsal = {
     bare = rehearsalView rehearsing;
     configured = rehearsalView rehearsingConfigured;
+    noUserUnits = rehearsalView (
+      eval (
+        [ self.nixosModules.default ]
+        ++ with' {
+          userUnits = lib.mkForce [ ];
+          ternHosts.host-b.readsUserUnits = lib.mkForce false;
+        }
+      )
+    );
     off = {
       commands = map (p: p.name) on.config.environment.systemPackages;
       units = lib.attrNames fleetUnits;
     };
   };
-  # A collector that only reads user units (no `readsHome`).
-  carrierWithoutHome =
-    (eval ([ self.nixosModules.default ] ++ with' { ternHosts.host-b.readsHome = lib.mkForce false; }))
-    .config.systemd.services.fleet-status-tern-host-b.serviceConfig;
   masks = {
     placeholder = on.config.systemd.services.fleet-status-send.serviceConfig.InaccessiblePaths;
     secretsKey =
@@ -245,6 +250,14 @@ in
     (bad "carrier-with-another-runtime-directory" {
       ternHosts.host-b.environment = lib.mkForce { XDG_RUNTIME_DIR = "/srv/example"; };
     })
+    (lib.nameValuePair "rehearsal-with-resolved" (
+      refusal (
+        (with' { rehearsal = true; })
+        ++ [
+          { services.resolved.enable = true; }
+        ]
+      )
+    ))
     (bad "rehearsal-without-host" {
       rehearsal = true;
       host = lib.mkForce null;

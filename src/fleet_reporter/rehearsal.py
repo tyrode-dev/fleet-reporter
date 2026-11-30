@@ -21,7 +21,7 @@ SECTION_STATES = ("ok", "stale", "error", "absent")
 LEAK_CLASSES = ("keys", "endpoints", "addresses", "accounts", "homes")
 LEAK_RESULTS = ("pass", "fail", "error")
 LEAK_SNAPSHOT = ("present", "absent")
-LEAK_ERRORS = ("none", "inventory", "snapshot", "config")
+LEAK_ERRORS = ("none", "inventory", "snapshot", "config", "internal")
 
 TOKEN_RE = re.compile(r"[a-z][a-z.-]{0,40}=[a-z0-9.-]{1,24}")
 
@@ -35,7 +35,8 @@ def _doc_counts(doc: dict[str, Any]) -> dict[str, int]:
         "interfaces": len(interfaces),
         "peers": sum(len(i["peers"]) for i in interfaces),
         "hosts": len(hosts),
-        "sessions": sum(len(h["sessions"]) for h in hosts),
+        # `counts-only` (the default) has no `sessions` key: the count of names is then zero
+        "sessions": sum(len(h.get("sessions", ())) for h in hosts),
         "units": len(units),
         "userunits": len(user_units),
         "userunits.read": sum(1 for u in user_units if u["load"] != "unknown"),

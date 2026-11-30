@@ -12,7 +12,7 @@ from pathlib import Path
 import harness
 import support
 from fleet_reporter import collectors, format as fmt
-from fleet_reporter.config import TernConfig, WireguardConfig
+from fleet_reporter.config import TernConfig, UserUnitsConfig, WireguardConfig
 
 NOW = 1_893_553_445.0
 
@@ -137,15 +137,14 @@ def wg_config(d: Path, wg: str) -> WireguardConfig:
     return WireguardConfig.load(str(support.write_json(d / "wg.json", {"wg": wg, "interfaces": table})))
 
 
-def tern_config(d: Path, binary: str, names: str, user_units=(), systemctl="/nonexistent") -> TernConfig:
-    data = {
-        "binary": binary,
-        "sessionNames": names,
-        "overlay": OVERLAY,
-        "userUnits": list(user_units),
-        "systemctl": systemctl,
-    }
+def tern_config(d: Path, binary: str, names: str) -> TernConfig:
+    data = {"binary": binary, "sessionNames": names, "overlay": OVERLAY}
     return TernConfig.load(str(support.write_json(d / "tern.json", data)))
+
+
+def user_units_config(d: Path, units: list[str], systemctl: str) -> UserUnitsConfig:
+    data = {"systemctl": systemctl, "userUnits": units}
+    return UserUnitsConfig.load(str(support.write_json(d / "user-units.json", data)))
 
 
 class Wireguard(unittest.TestCase):
@@ -333,42 +332,14 @@ class Tern(unittest.TestCase):
         self.assertEqual((out["sessionCount"], len(out["sessions"]), len(out["clients"])), (40, 32, 32))
         self.assertEqual(fmt.check_fragment_data("tern", out), [])
 
-    def test_user_units_are_read_by_the_collector_of_the_user(self):
-        with support.tmpdir() as d:
-            d = Path(d)
-            systemctl = d / "systemctl"
-            systemctl.write_text(harness.FAKE_SYSTEMCTL.format(python=sys.executable))
-            systemctl.chmod(0o755)
-            (d / "systemctl.json").write_text(
-                json.dumps(
-                    {
-                        "units": {
-                            "example-user.service": {
-                                "load": "loaded",
-                                "active": "active",
-                                "sub": "running",
-                                "entered": 5_000_000,
-                            }
-                        }
-                    }
-                )
-            )
-            out = asyncio.run(
-                collectors.tern(tern_config(d, tern_binary(d), "names", ["example-user.service"], str(systemctl)))
-            )
-        (unit,) = out["units"]
-        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-user", "user", "active"))
+    def test_the_tern_collector_never_reads_user_units(self):
+        out = self.collect("names")
+        self.assertNotIn("units", out)
         self.assertEqual(fmt.check_fragment_data("tern", out), [])
-
-    def test_unreadable_user_units_leave_the_host_answer_standing_and_are_listed_as_unknown(self):
-        out = self.collect("names", user_units=["example-user.service"], systemctl="/nonexistent")
-        (unit,) = out["units"]
-        self.assertEqual(
-            (unit["id"], unit["scope"], unit["load"], unit["active"], unit["sub"], unit["result"], unit["sinceS"]),
-            ("example-user", "user", "unknown", "unknown", "unknown", "unknown", None),
-        )
-        self.assertEqual(out["sessionCount"], 2)
-        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+        with_units = {**out, "units": []}
+        self.assertNotEqual(
+            fmt.check_fragment_data("tern", with_units), []
+        )  # a tern fragment carrying units is refused
 
     def hostile(self, mutate, names="names", version="tern 4.5.6"):
         inspect = json.loads(json.dumps(INSPECT))
@@ -430,6 +401,25 @@ class Tern(unittest.TestCase):
         # A name that merely has a colon and digits in another form is kept.
         kept = self.hostile(lambda i: i["sessions"][0].update(name="standup 10:30:45 notes"))
         self.assertEqual(kept["sessions"][0]["name"], "standup 10:30:45 notes")
+
+    def test_a_claimed_name_is_examined_whole_before_it_is_cut(self):
+        def principal(text):
+            def mutate(i):
+                i["clients"][1]["identity"]["hops"][0]["principal"] = text
+
+            return self.hostile(mutate)["clients"][1]["peer"]
+
+        # A long name that ends in an address or an endpoint emits nothing of it (once the leading octets were sent).
+        for tail in ("192.0.2.77", "198.51.100.200", "db.example.test:8080"):
+            for padding in (30, 41, 44, 100, 200):
+                with self.subTest(tail=tail, padding=padding):
+                    peer = principal("tern@" + "x" * padding + "-" + tail)
+                    self.assertEqual(peer, {"name": "_", "source": "claimed"})
+        # The forms the rule table lists beyond the plain ones.
+        self.assertEqual(principal("xtern@phone")["name"], "phone")  # the pattern is not anchored
+        self.assertEqual(principal("user@h tern@phone")["name"], "phone")
+        self.assertEqual(principal("tern@db:0443")["name"], "db")  # a port with a leading zero is not a port
+        self.assertEqual(principal("tern@" + "a" * 60)["name"], "a" * 48)  # a long plain name is cut, not reduced
 
     def test_a_claimed_principal_that_is_a_host_and_a_port_is_reduced_whole(self):
         def principal(text):
@@ -499,7 +489,7 @@ class WholePath(unittest.TestCase):
         )
         support.write_json(
             d / "tern.json",
-            {"binary": tern, "sessionNames": names, "overlay": OVERLAY, "userUnits": [], "systemctl": "/nonexistent"},
+            {"binary": tern, "sessionNames": names, "overlay": OVERLAY},
         )
         main = str(support.ROOT / "src" / "main.py")
         for role, name in (
@@ -569,6 +559,69 @@ class WholePath(unittest.TestCase):
 
         walk(doc["tern"])
         self.assertLessEqual(strings, allowed)
+
+
+class UserUnits(unittest.TestCase):
+    """The unit that reads user units runs only this repository's code and `systemctl --user show`."""
+
+    def systemctl(self, d: Path, states: dict) -> str:
+        path = d / "systemctl"
+        path.write_text(harness.FAKE_SYSTEMCTL.format(python=sys.executable))
+        path.chmod(0o755)
+        (d / "systemctl.json").write_text(json.dumps({"units": states}))
+        return str(path)
+
+    def test_the_declared_units_are_read(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {
+                "example-user.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 5_000_000}
+            }
+            out = asyncio.run(
+                collectors.user_units(user_units_config(d, ["example-user.service"], self.systemctl(d, states)))
+            )
+        (unit,) = out["units"]
+        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-user", "user", "active"))
+        self.assertEqual(fmt.check_fragment_data("user-units", out), [])
+
+    def test_unreadable_user_units_are_listed_as_unknown_never_left_out(self):
+        with support.tmpdir() as d:
+            out = asyncio.run(
+                collectors.user_units(user_units_config(Path(d), ["example-user.service"], "/nonexistent"))
+            )
+        (unit,) = out["units"]
+        self.assertEqual(
+            (unit["id"], unit["scope"], unit["load"], unit["active"], unit["sub"], unit["result"], unit["sinceS"]),
+            ("example-user", "user", "unknown", "unknown", "unknown", "unknown", None),
+        )
+        self.assertEqual(fmt.check_fragment_data("user-units", out), [])
+
+    def test_a_fragment_that_is_not_user_scope_or_carries_anything_else_is_refused(self):
+        unit = {
+            "id": "u",
+            "scope": "system",
+            "load": "loaded",
+            "active": "active",
+            "sub": "running",
+            "result": "success",
+            "sinceS": 1,
+        }
+        self.assertNotEqual(fmt.check_fragment_data("user-units", {"units": [unit]}), [])
+        self.assertNotEqual(fmt.check_fragment_data("user-units", {"units": [], "extra": 1}), [])
+
+    def test_the_role_writes_the_fragment(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {"example-user.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 1}}
+            config = support.write_json(
+                d / "u.json", {"systemctl": self.systemctl(d, states), "userUnits": ["example-user.service"]}
+            )
+            run = subprocess.run(
+                [sys.executable, str(support.ROOT / "src" / "main.py"), "collect-user-units", str(config)],
+                capture_output=True,
+            )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(fmt.check_fragment_data("user-units", json.loads(run.stdout)), [])
 
 
 if __name__ == "__main__":

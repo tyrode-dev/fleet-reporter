@@ -63,7 +63,6 @@ class Machine:
         self.inventory = ["peer-1", "peer-2", "peer-3"]
         self.system_units: list[str] = []
         self.user_units: list[str] = []
-        self.carrier: str | None = None
         self.wireguard_interfaces: list[str] = ["wg-a", "wg-b"]
         self.endpoint = "https://localhost:1/api/fleet-status/ingest"
         self.host = "machine-1"
@@ -103,7 +102,6 @@ class Machine:
                 "ternHosts": list(self.tern_hosts),
                 "systemUnits": self.system_units,
                 "userUnits": self.user_units,
-                "userUnitCarrier": self.carrier,
                 "credential": "signing-key",
                 "systemctl": str(self.systemctl),
                 "openssl": support.OPENSSL,
@@ -177,7 +175,7 @@ def tick_with(
     )
     support.write_json(
         directory / "tern.json",
-        {"binary": tern, "sessionNames": names, "overlay": tc.OVERLAY, "userUnits": [], "systemctl": "/nonexistent"},
+        {"binary": tern, "sessionNames": names, "overlay": tc.OVERLAY},
     )
     main = str(support.ROOT / "src" / "main.py")
     results = []

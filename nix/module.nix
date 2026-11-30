@@ -100,7 +100,6 @@ let
     ternHosts = lib.attrNames cfg.ternHosts;
     systemUnits = cfg.systemUnits;
     userUnits = cfg.userUnits;
-    userUnitCarrier = carrierId;
     credential = "signing-key";
     inherit systemctl;
     openssl = "${pkgs.openssl.bin}/bin/openssl";
@@ -157,8 +156,39 @@ let
       binary = host.binary;
       inherit (cfg) sessionNames;
       overlay = cfg.peerTable.overlay;
-      userUnits = if host.readsUserUnits then cfg.userUnits else [ ];
-      inherit systemctl;
+    };
+
+  # The unit that reads the user units: this repository's own code and `systemctl --user show`, nothing else.
+  userUnitsConfig = config' "user-units" {
+    inherit systemctl;
+    userUnits = cfg.userUnits;
+  };
+  carrierHost = if carrierId == null then null else cfg.ternHosts.${carrierId};
+  userUnitsService =
+    let
+      runtime = carrierHost.environment.XDG_RUNTIME_DIR or "/run/user/invalid"; # an assertion refuses a missing one
+    in
+    hardeningFor
+    // {
+      description = "Fleet status: read the user units of the account that runs them";
+      after = [ "systemd-tmpfiles-setup.service" ];
+      environment.XDG_RUNTIME_DIR = runtime;
+      serviceConfig =
+        common
+        // collectorOutput "user-units"
+        // {
+          ExecStart = "${python} -B -s -E ${main} collect-user-units ${userUnitsConfig}";
+          User = carrierHost.user;
+          IPAddressDeny = "any";
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+          # [test] The user manager answers on `systemd/private` in the account's runtime directory. That one socket is
+          # all this unit gets of it: the home directories are hidden (an empty tmpfs over /home, /root and /run/user)
+          # and nothing else of the directory is there. The unit can talk to its account's user manager through it, and
+          # that is all it does; it runs no workspace program. The leading `-` ignores a socket that does not exist yet
+          # (an account that has not logged in): the units are then reported `unknown`.
+          ProtectHome = "tmpfs";
+          BindReadOnlyPaths = [ "-${runtime}/systemd/private" ];
+        };
     };
 
   # What every unit has. All settings of this block are [spec] except where the unit says otherwise.
@@ -234,22 +264,10 @@ let
           # [spike] tern inspect worked as the daemon's own account and as the primary user with no IP network.
           IPAddressDeny = "any";
           RestrictAddressFamilies = [ "AF_UNIX" ];
-          # [spec] the Tern binary of a host may live under the home profile, which must stay readable.
-          # [test] A collector that reads user units needs its own account's runtime directory (the user manager's
-          # socket), which ProtectHome=true hides. It keeps the home directories hidden (an empty tmpfs) and gets
-          # that one directory, read-only; `readsHome` keeps its meaning (all of /home, read-only).
-          ProtectHome =
-            if host.readsHome then
-              "read-only"
-            else if host.readsUserUnits then
-              "tmpfs"
-            else
-              true;
-        }
-        // lib.optionalAttrs (host.readsUserUnits && !host.readsHome) {
-          # The leading `-` ignores a directory that does not exist yet (the user manager of an account that has not logged
-          # in, early in boot): the unit still starts, and its user units are reported `unknown`, not the whole host lost.
-          BindReadOnlyPaths = [ "-${host.environment.XDG_RUNTIME_DIR}" ];
+          # [spec] the Tern binary of a host may live under the home profile, which must stay readable. The account's
+          # runtime directory (its user manager's sockets, an agent's) is never visible to this unit: the user units
+          # are read by their own unit, which runs no workspace program.
+          ProtectHome = if host.readsHome then "read-only" else true;
         };
     };
 
@@ -277,11 +295,25 @@ let
     ]
     ++ cfg.denyAddresses;
   };
+  nameServicePaths = [
+    "/run/nscd"
+    "/run/systemd/resolve"
+    "/var/lib/sss"
+  ];
+  rehearsalUser = "fleet-status-rehearsal";
+
   # [test] In rehearsal sending is impossible, not skipped: no address family but the local socket of the system bus,
   # and no address at all.
   senderNoNetwork = {
     RestrictAddressFamilies = [ "AF_UNIX" ];
     IPAddressDeny = "any";
+    # A name lookup from the sandbox would make the system's name-service daemon (or the resolver) send a DNS query,
+    # which can carry data out. The sender never resolves a name; the sockets of those services are masked (a path
+    # that does not exist is ignored). What stays reachable: the journal and the system bus (README).
+    InaccessiblePaths = map (p: "-${p}") (maskedPaths ++ nameServicePaths);
+    # The sender and the leak check share one dynamic user, so that the snapshot can stay mode 0600.
+    User = rehearsalUser;
+    StandardError = "null"; # nothing but the one line, which the program itself writes, reaches the journal
     # The snapshot is kept here, mode 0600, for the leak check; the key of the run is made here and deleted at once.
     RuntimeDirectory = rehearsalDirectory;
     RuntimeDirectoryMode = "0700";
@@ -300,9 +332,9 @@ let
     ++ lib.optional (!rehearsing) "network-online.target"
     ++ collectorUnits;
     wants = lib.optional (!rehearsing) "network-online.target" ++ collectorUnits;
-    # The leak check runs after the sender, whatever its verdict.
+    # The leak check runs after a sender that finished; a sender that failed leaves no snapshot to search, and the
+    # result command says so.
     onSuccess = lib.optional rehearsing leakService;
-    onFailure = lib.optional rehearsing leakService;
     serviceConfig =
       common
       // {
@@ -316,21 +348,27 @@ let
         # reports a missing key. [owner] Confirmed by the owner's run (README, "Rehearsal on the real machine").
         InaccessiblePaths = map (p: "-${p}") maskedPaths;
         ProtectHome = true; # [spec]
+        # [test] A crash of the sender or of a tool it runs must not leave the throwaway key in a core dump.
+        LimitCORE = 0;
       }
       // (if rehearsing then senderNoNetwork else senderCredential // senderNetwork);
   };
 
-  # [test] The leak check of a rehearsal: root, no network, no capability but the one that reads the tunnel's state,
-  # no write access outside its runtime directory, and nothing it does not need.
+  # [test] The leak check of a rehearsal: the sender's dynamic user (so that it can read the snapshot, mode 0600) with
+  # the one capability that reads the tunnel's state, like the tunnel collector; no network, no write access outside
+  # its runtime directory, nothing it does not need, and nothing on its standard error (an exception could carry a value).
   leakCheckService = hardeningFor // {
     description = "Fleet status: search the rehearsal snapshot for what must never appear";
     after = [ "fleet-status-send.service" ];
     serviceConfig = common // {
       ExecStart = "${python} -B -s -E ${main} leak-check ${leakConfig}";
+      DynamicUser = true;
+      User = rehearsalUser;
       RuntimeDirectory = rehearsalDirectory;
       RuntimeDirectoryMode = "0700";
       RuntimeDirectoryPreserve = "no"; # the snapshot goes when the check has read it
-      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ]; # `wg show` of the tunnel
+      AmbientCapabilities = [ "CAP_NET_ADMIN" ]; # `wg show` of the tunnel
+      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
       IPAddressDeny = "any";
       RestrictAddressFamilies = [
         "AF_NETLINK"
@@ -340,6 +378,7 @@ let
       PrivateDevices = true;
       ProtectProc = "invisible";
       ProcSubset = "pid";
+      StandardError = "null";
       InaccessiblePaths = [
         "-/run/secrets"
         "-/run/user"
@@ -351,7 +390,8 @@ let
   collectorUnits = [
     "fleet-status-wireguard.service"
   ]
-  ++ map (id: "fleet-status-tern-${id}.service") (lib.attrNames cfg.ternHosts);
+  ++ map (id: "fleet-status-tern-${id}.service") (lib.attrNames cfg.ternHosts)
+  ++ lib.optional (carrierId != null) "fleet-status-user-units.service";
 
   unitSuffixes = [
     ".service"
@@ -469,7 +509,7 @@ in
             readsUserUnits = mkOption {
               type = types.bool;
               default = false;
-              description = "This collector also reports `userUnits` (it runs as the account whose user manager owns them). At most one host.";
+              description = "The declared `userUnits` are read by their own small unit, `fleet-status-user-units`, running as this host's account (the account whose user manager owns them), and not by the unit that runs the workspace program. That unit can talk to the account's user manager and nothing else; it needs `environment.XDG_RUNTIME_DIR` set to `/run/user/<uid>`. At most one host.";
             };
           };
         }
@@ -642,7 +682,11 @@ in
             !h.readsUserUnits
             || builtins.match "/run/user/[0-9]{1,10}" (h.environment.XDG_RUNTIME_DIR or "") != null
           ) (lib.attrValues cfg.ternHosts);
-          message = "services.fleet-status.ternHosts: a host with readsUserUnits needs environment.XDG_RUNTIME_DIR set to its account's runtime directory (/run/user/<uid>), the only directory its unit sees besides the system's.";
+          message = "services.fleet-status.ternHosts: a host with readsUserUnits needs environment.XDG_RUNTIME_DIR set to its account's runtime directory (/run/user/<uid>): the unit that reads the user units binds that account's `systemd/private` socket and nothing else of it.";
+        }
+        {
+          assertion = !(rehearsing && (config.services.resolved.enable or false));
+          message = "services.fleet-status.rehearsal: the sender keeps the system bus, and through it a running systemd-resolved would answer name lookups (a DNS query can carry data out); set services.resolved.enable = false for the rehearsal.";
         }
         {
           assertion = lib.all (
@@ -669,6 +713,7 @@ in
       fleet-status-send = sendService;
     }
     // lib.optionalAttrs rehearsing { fleet-status-leak-check = leakCheckService; }
+    // lib.optionalAttrs (carrierId != null) { fleet-status-user-units = userUnitsService; }
     // lib.mapAttrs' (
       id: host: lib.nameValuePair "fleet-status-tern-${id}" (ternService id host)
     ) cfg.ternHosts;

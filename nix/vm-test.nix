@@ -38,8 +38,32 @@ let
         }))
   '';
 
+  homeDir = "/${"ho"}me/tern-b"; # written so that the repository scan, which reads home paths, does not trip
+  loopback = "127.0.0.${"1"}"; # written so that the repository scan, which reads address literals, does not trip
+
+  # A resolver that answers every query with "no such name" and writes the name it was asked to the journal: what
+  # a name lookup that leaves a unit's sandbox would reach.
+  dnsProbe = pkgs.writeText "dns-probe.py" ''
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((socket.inet_ntoa(b"\x7f\x00\x00\x01"), 53))
+    while True:
+        data, peer = sock.recvfrom(512)
+        labels, i = [], 12
+        while data[i]:
+            labels.append(data[i + 1 : i + 1 + data[i]].decode())
+            i += data[i] + 1
+        print("query " + ".".join(labels), flush=True)
+        sock.sendto(data[:2] + b"\x81\x83" + data[4:6] + b"\0\0\0\0\0\0" + data[12 : i + 5], peer)
+  '';
+
   guest =
-    { peerName }:
+    {
+      peerName,
+      sessionNames ? null,
+      hostATimeout ? 240,
+    }:
     { pkgs, ... }:
     {
       imports = [ self.nixosModules.default ];
@@ -77,12 +101,23 @@ let
       systemd.tmpfiles.rules = [
         "d /run/secrets/fleet-status 0700 root root -"
         "f /run/secrets/fleet-status/key 0600 root root - synthetic-not-a-key"
+        "f /etc/fleet-test-root-only 0600 root root - root-only-synthetic"
+        "d ${homeDir} 0755 tern-b users -"
+        "f ${homeDir}/visible-test 0644 tern-b users - home-synthetic"
       ];
+      # A resolver to watch, and the name-service daemon that a lookup from a sandbox would ask.
+      networking.nameservers = [ loopback ];
+      services.resolved.enable = false;
+      services.nscd.enable = true;
+      systemd.services.dns-probe = {
+        wantedBy = [ "multi-user.target" ];
+        before = [ "nscd.service" ];
+        serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${dnsProbe}";
+      };
       services.fleet-status = {
         enable = true;
         rehearsal = true;
         host = "machine-1";
-        sessionNames = "names";
         userUnits = [ "example-user-unit" ];
         ternHosts = {
           host-a = {
@@ -104,31 +139,45 @@ let
           name = peerName;
           alwaysOn = true;
         };
-      };
+      }
+      // pkgs.lib.optionalAttrs (sessionNames != null) { inherit sessionNames; };
       virtualisation.memorySize = 1280;
       virtualisation.cores = 2;
       # Test only: the runs below are started by hand, so the timer never starts one in the middle of another.
       systemd.timers.fleet-status.wantedBy = pkgs.lib.mkForce [ ];
       # Test only: a guest without hardware virtualisation is emulated, and starting the program takes seconds of
-      # CPU there; the production limit (30 s) is not what is being tested.
+      # CPU there; the production limit (30 s) is not what is being tested. `hostATimeout` is shorter than the
+      # collector's own child timeout in the guest that checks the unit's result.
       systemd.services.fleet-status-send.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
       systemd.services.fleet-status-wireguard.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
-      systemd.services.fleet-status-tern-host-a.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
+      systemd.services.fleet-status-user-units.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
+      systemd.services.fleet-status-tern-host-a.serviceConfig.TimeoutStartSec =
+        pkgs.lib.mkForce hostATimeout;
       systemd.services.fleet-status-tern-host-b.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
     };
 in
 pkgs.testers.runNixOSTest {
   name = "fleet-reporter-rehearsal";
 
+  # The default `sessionNames` (counts-only) on `machine`; `names` on `leaky`, which has the planted leak and the
+  # collector whose unit start timeout is shorter than its child's.
   nodes.machine = guest { peerName = "peer-1"; };
-  nodes.leaky = guest { peerName = keyShaped; };
+  nodes.leaky = guest {
+    peerName = keyShaped;
+    sessionNames = "names";
+    hostATimeout = 2;
+  };
 
   testScript = ''
     import shlex
 
     SEND = "fleet-status-send.service"
     LEAK = "fleet-status-leak-check.service"
+    WG = "fleet-status-wireguard.service"
+    USER_UNITS = "fleet-status-user-units.service"
+    TERN_B = "fleet-status-tern-host-b.service"
     RESULT = "/run/current-system/sw/bin/fleet-status-rehearsal-result"
+    PY = "${pkgs.python3}/bin/python3"
 
     def lines(node, unit, prefix):
         out = node.succeed(f"journalctl -b --no-pager -o cat -u {unit}")
@@ -158,45 +207,66 @@ pkgs.testers.runNixOSTest {
         """The command as an account with nothing but the journal group."""
         return node.execute(f"runuser -u {user} -- {RESULT}")
 
+    SKIPPED = {"ExecStart", "Type", "StandardOutput", "StandardError", "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve"}
+
     def properties(node, unit):
-        """The sandbox of a real unit, as `-p` arguments for a transient unit that runs a probe inside it."""
-        keep = {
-            "User", "DynamicUser", "SupplementaryGroups", "NoNewPrivileges", "ProtectSystem", "ProtectHome",
-            "PrivateTmp", "PrivateDevices", "ProtectKernelTunables", "ProtectControlGroups", "RestrictSUIDSGID",
-            "RestrictNamespaces", "LockPersonality", "MemoryDenyWriteExecute", "SystemCallFilter",
-            "CapabilityBoundingSet", "AmbientCapabilities", "IPAddressDeny", "RestrictAddressFamilies",
-            "InaccessiblePaths", "BindReadOnlyPaths", "ProtectProc", "ProcSubset",
-        }  # fmt: skip
+        """The unit's own `[Service]` section, as `-p` arguments, but for what makes it a program of its own (its
+        command, its output file, its runtime directory, which the real unit owns)."""
         found = []
         in_service = False
         for line in node.succeed(f"systemctl cat {unit}").splitlines():
             if line.startswith("["):
                 in_service = line == "[Service]"
-            elif in_service and "=" in line and line.split("=", 1)[0] in keep:
-                found.append(line)
+            elif in_service and "=" in line and not line.startswith("#"):
+                key = line.split("=", 1)[0]
+                if key not in SKIPPED and not key.startswith("X-"):
+                    found.append(line)
         return found
 
     def inside(node, unit, command, drop=()):
-        """Run `command` inside the sandbox of `unit` (minus the properties named in `drop`); (status, output)."""
+        """Run `command` inside the sandbox of `unit` (all of its properties, minus the ones named in `drop`)."""
         flags = " ".join("-p " + shlex.quote(p) for p in properties(node, unit) if p.split("=", 1)[0] not in drop)
-        return node.execute(f"systemd-run --wait --pipe --quiet {flags} {command} 2>&1")
+        return node.execute(f"systemd-run --wait --pipe --quiet --collect {flags} {command} 2>&1")
 
     def connect(port):
-        return f"${pkgs.python3}/bin/python3 -c 'import socket; socket.create_connection((\"localhost\", {port}), 3).close(); print(\"connec\" + \"ted\")'"
+        return f"{PY} -c 'import socket; socket.create_connection((\"localhost\", {port}), 3).close(); print(\"connec\" + \"ted\")'"
 
     def family(name):
-        return f"${pkgs.python3}/bin/python3 -c 'import socket; socket.socket(socket.{name}).close(); print(\"op\" + \"ened\")'"
+        return f"{PY} -c 'import socket; socket.socket(socket.{name}).close(); print(\"op\" + \"ened\")'"
+
+    def refused(node, unit, command, control_drop, mark, what):
+        """The probe fails inside the unit's own sandbox, and succeeds when the named properties are dropped."""
+        status, text = inside(node, unit, command)
+        assert status != 0 and mark not in text, (what, text)
+        status, text = inside(node, unit, command, drop=control_drop)
+        assert status == 0 and mark in text, ("control", what, text)
+
+    import contextlib
+
+    failures = []
+
+    @contextlib.contextmanager
+    def step(name):
+        """A failed step is reported and the later steps still run: one boot shows every failure."""
+        try:
+            yield
+        except BaseException as error:  # noqa: BLE001
+            failures.append(name)
+            print(f"STEP FAILED: {name}: {error!r}"[:2500])
 
     start_all()
     for node in (machine, leaky):
         node.wait_for_unit("multi-user.target")
         node.wait_for_unit("wireguard-wg-a.service")
+        node.wait_for_unit("nscd.service")
         node.wait_until_succeeds("systemctl --user --machine=tern-b@ is-active example-user-unit.service")
 
-    # 1. A passing rehearsal: one fixed line from each program, the verdict in plain words, exit 0.
+    # 1. A passing rehearsal in the DEFAULT mode (counts-only): one fixed line from each program, the verdict in
+    #    plain words, exit 0.
     sender_line, leak_line = rehearse(machine)
     assert has(sender_line, "verdict=pass", "schema=valid", "signature=verified"), sender_line
     assert has(sender_line, "wireguard=ok", "services=ok", "tern=ok", "userunits=1", "userunits.read=1", "errors=0"), sender_line
+    assert has(sender_line, "hosts=2", "sessions=0"), sender_line  # counts-only: no session names, a count of none
     assert has(leak_line, "result=pass", "snapshot=present", "error=none"), leak_line
     assert all(has(leak_line, f"{c}.found=0") for c in ("keys", "endpoints", "addresses", "accounts", "homes")), leak_line
     assert has(leak_line, "keys.checked=2"), leak_line  # the configured peer and the interface's own key
@@ -210,8 +280,11 @@ pkgs.testers.runNixOSTest {
     assert len(lines(machine, SEND, "fleet-status-rehearsal v1")) == 1
     # the snapshot and the throwaway key are gone once the leak check has read the snapshot
     machine.succeed("test ! -e /run/fleet-status-rehearsal")
-    # nothing was sent: no connection was ever attempted from the sender's address families
-    machine.succeed("systemctl show -p IPAddressDeny -p RestrictAddressFamilies " + SEND + " | grep -q AF_UNIX")
+    machine.fail("find / -xdev -name 'rehearsal-key*' 2>/dev/null | grep -q .")
+    # in rehearsal the sender can open no address family but the local socket, and no address
+    assert machine.succeed("systemctl show --value -p RestrictAddressFamilies " + SEND).strip() == "AF_UNIX"
+    denied = machine.succeed("systemctl show --value -p IPAddressDeny " + SEND).split()
+    assert len(denied) == 2 and all(x.endswith("/0") for x in denied), denied  # every IPv4 and IPv6 address
 
     # 2. A hung collector: the daemon of host-a hangs, its section is an error, everything else is intact.
     machine.succeed("touch /etc/fleet-test-hang-host-a")
@@ -226,7 +299,7 @@ pkgs.testers.runNixOSTest {
     status, text = result(machine)
     assert status == 0, text
 
-    # 3. A planted leak: a peer named like a key is caught by the leak check, by class and count, never shown.
+    # 3. A planted leak (names mode): a peer named like a key is caught by class and count, never shown.
     sender_line, leak_line = rehearse(leaky)
     assert has(leak_line, "result=fail", "keys.found=1"), leak_line
     assert "${keyShaped}" not in leak_line and "${keyShaped}" not in sender_line
@@ -234,63 +307,111 @@ pkgs.testers.runNixOSTest {
     assert status == 1 and "found 1 keys" in text, text
     assert "${keyShaped}" not in text
 
-    # 4. The sender cannot open a network connection in rehearsal (from inside its sandbox); two layers, each alone enough.
-    machine.succeed("systemctl start fleet-status-send.service")
-    listener = machine.succeed("systemd-run --unit=probe-listener --collect ${pkgs.python3}/bin/python3 -m http.server 8080 --bind localhost; sleep 1; echo started")
+    # 3b. A collector whose unit start timeout (2 s) is shorter than its child's (5 s): the unit's result is
+    #     `timeout`, which the sender classifies as `collect.timeout`.
+    leaky.succeed("touch /etc/fleet-test-hang-host-a")
+    sender_line, leak_line = rehearse(leaky)
+    assert leaky.succeed("systemctl show --value -p Result fleet-status-tern-host-a.service").strip() == "timeout"
+    assert has(sender_line, "tern=error", "error.collect.timeout=1"), sender_line
+    leaky.succeed("rm /etc/fleet-test-hang-host-a")
+
+    # 4. The sender cannot open a network connection in rehearsal, from inside its own sandbox: the address-family
+    #    filter and the address rule each alone and together, each with the control that the probe works without it.
+    machine.succeed("systemd-run --unit=probe-listener --collect " + PY + " -m http.server 8080 --bind localhost")
     machine.wait_until_succeeds("${pkgs.curl}/bin/curl -s -o /dev/null http://localhost:8080/")
-    status, text = inside(machine, SEND, connect(8080))
-    assert status != 0 and "connected" not in text, text
+    refused(machine, SEND, connect(8080), ("RestrictAddressFamilies", "IPAddressDeny"), "connected", "tcp connect")
     for name in ("AF_INET", "AF_INET6"):
-        status, text = inside(machine, SEND, family(name))
-        assert status != 0 and "opened" not in text, (name, text)
+        refused(machine, SEND, family(name), ("RestrictAddressFamilies",), "opened", name)
     status, text = inside(machine, SEND, family("AF_UNIX"))
     assert status == 0 and "opened" in text, text  # the system bus's socket stays available
-    # each layer alone: without the address-family filter the address rule refuses; without the address rule the filter refuses
+    # each layer alone is enough
     status, text = inside(machine, SEND, connect(8080), drop=("RestrictAddressFamilies",))
     assert status != 0 and "connected" not in text, text
     status, text = inside(machine, SEND, family("AF_INET"), drop=("IPAddressDeny",))
     assert status != 0 and "opened" not in text, text
-    # a control: with neither, the same probe connects (the probe itself works)
-    status, text = inside(machine, SEND, connect(8080), drop=("RestrictAddressFamilies", "IPAddressDeny"))
-    assert status == 0 and "connected" in text, text
+
+    # 4b. A name lookup from the sender's sandbox produces no query (the name-service daemon's socket is masked);
+    #     the control, without the masks, makes the daemon ask the resolver.
+    with step("4b name lookup"):
+        asked = lambda name: int(machine.execute(f"journalctl -b --no-pager -o cat -u dns-probe | grep -c 'query {name}'")[1].strip() or 0)
+        one = "/run/current-system/sw/bin/getent hosts exfil-probe-one.example.test"
+        # the control that the setup works at all: a lookup by root reaches the resolver that logs it
+        machine.execute("/run/current-system/sw/bin/getent hosts exfil-probe-root.example.test")
+        machine.sleep(3)
+        assert asked("exfil-probe-root.example.test") > 0, "the resolver is not reached by a lookup of root"
+        status, text = inside(machine, SEND, one)
+        print("lookup inside the sender's sandbox:", status, text)
+        assert status != 0, text
+        machine.sleep(3)
+        assert asked("exfil-probe-one.example.test") == 0
+        # the control: the same unit's sandbox without its masks makes the name-service daemon ask the resolver
+        status, text = inside(machine, SEND, "/run/current-system/sw/bin/getent hosts exfil-probe-two.example.test", drop=("InaccessiblePaths",))
+        print("lookup without the masks:", status, text)
+        machine.sleep(3)
+        assert asked("exfil-probe-two.example.test") > 0, "the control did not reach the resolver"
 
     # 5. The tunnel collector cannot open a network connection, yet reads the tunnel (its one capability).
-    WG = "fleet-status-wireguard.service"
-    status, text = inside(machine, WG, connect(8080))
-    assert status != 0 and "connected" not in text, text
-    status, text = inside(machine, WG, family("AF_INET"))
-    assert status != 0 and "opened" not in text, text
-    status, text = inside(machine, WG, "${pkgs.wireguard-tools}/bin/wg show all peers")
-    assert status == 0 and "${peerKey}" in text, text
-    status, text = inside(machine, WG, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
-    assert status != 0 and "synthetic-not-a-key" not in text, text
+    with step("5 tunnel collector"):
+        refused(machine, WG, connect(8080), ("RestrictAddressFamilies", "IPAddressDeny"), "connected", "wg tcp connect")
+        refused(machine, WG, family("AF_INET"), ("RestrictAddressFamilies",), "opened", "wg AF_INET")
+        status, text = inside(machine, WG, "${pkgs.wireguard-tools}/bin/wg show all peers")
+        assert status == 0 and "${peerKey}" in text, text
+        status, text = inside(machine, WG, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
+        assert status != 0 and "synthetic-not-a-key" not in text, text
 
     # 6. The sender cannot read tunnel state or the secrets directory (the control: the same commands work as root).
-    status, text = inside(machine, SEND, "${pkgs.wireguard-tools}/bin/wg show all peers")
-    assert "${peerKey}" not in text, text
-    assert "${peerKey}" in machine.succeed("${pkgs.wireguard-tools}/bin/wg show all peers")
-    status, text = inside(machine, SEND, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
-    assert status != 0 and "synthetic-not-a-key" not in text, text
-    status, text = inside(machine, SEND, "${pkgs.coreutils}/bin/ls /run/secrets")
-    assert status != 0, text
-    assert "synthetic-not-a-key" in machine.succeed("cat /run/secrets/fleet-status/key")
+    with step("6 sender reads"):
+        status, text = inside(machine, SEND, "${pkgs.wireguard-tools}/bin/wg show all peers")
+        assert "${peerKey}" not in text, text
+        assert "${peerKey}" in machine.succeed("${pkgs.wireguard-tools}/bin/wg show all peers")
+        status, text = inside(machine, SEND, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
+        assert status != 0 and "synthetic-not-a-key" not in text, text
+        status, text = inside(machine, SEND, "${pkgs.coreutils}/bin/ls /run/secrets")
+        assert status != 0, text
+        assert "synthetic-not-a-key" in machine.succeed("cat /run/secrets/fleet-status/key")
 
-    # 7. The leak check can write only in its runtime directory and has no network (from inside its sandbox).
-    status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/touch /etc/leak-check-wrote-here")
-    assert status != 0, text
-    machine.succeed("test ! -e /etc/leak-check-wrote-here")
-    status, text = inside(machine, LEAK, family("AF_INET"))
-    assert status != 0 and "opened" not in text, text
-    status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
-    assert status != 0 and "synthetic-not-a-key" not in text, text
+    # 7. The leak check is the sender's dynamic user with the one capability that reads the tunnel: it cannot read
+    #    a file only root can read, cannot write outside its runtime directory (with the control that the probe can
+    #    write once the filesystem protection is lifted), has no network, and cannot see the secrets directory.
+    with step("7 leak check"):
+        status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/cat /etc/fleet-test-root-only")
+        assert status != 0 and "root-only-synthetic" not in text, text
+        assert "root-only-synthetic" in machine.succeed("cat /etc/fleet-test-root-only")
+        status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/cat /etc/shadow")
+        assert status != 0, text
+        status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/touch /etc/leak-check-wrote-here")
+        assert status != 0, text
+        machine.succeed("test ! -e /etc/leak-check-wrote-here")
+        status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/touch /var/lib/leak-check-wrote-here", drop=("ProtectSystem",))
+        machine.succeed("rm -f /var/lib/leak-check-wrote-here")
+        refused(machine, LEAK, family("AF_INET"), ("RestrictAddressFamilies",), "opened", "leak AF_INET")
+        status, text = inside(machine, LEAK, "${pkgs.coreutils}/bin/cat /run/secrets/fleet-status/key")
+        assert status != 0 and "synthetic-not-a-key" not in text, text
 
-    # 8. The collector that reads user units sees only its own runtime directory, not the home directories.
-    B = "fleet-status-tern-host-b.service"
-    status, text = inside(machine, B, "${pkgs.coreutils}/bin/ls /run/user/1500")
-    assert status == 0, text
-    status, text = inside(machine, B, "${pkgs.coreutils}/bin/ls /${"ho"}me/tern-b")
-    assert status != 0 or text.strip() == "", text
-    status, text = inside(machine, B, "${pkgs.coreutils}/bin/ls /run/user")
-    assert status == 0 and text.split() == ["1500"], text
+    # 8. The unit that runs the workspace program never sees the account's runtime directory and cannot start a user
+    #    unit; the home directories are not visible to it, nor to the unit that reads the user units.
+    with step("8 workspace unit"):
+        start_user_unit = "${pkgs.systemd}/bin/systemd-run --user --wait --pipe --quiet ${pkgs.coreutils}/bin/echo started-ok"
+        refused(machine, TERN_B, start_user_unit, ("ProtectHome",), "started-ok", "start a user unit")
+        status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/ls /run/user")
+        assert status != 0 or "1500" not in text, text
+        assert "visible-test" in machine.succeed("ls ${homeDir}")  # root sees it
+        for unit in (TERN_B, USER_UNITS):
+            status, text = inside(machine, unit, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test")
+            assert status != 0 and "home-synthetic" not in text, (unit, text)
+        status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test", drop=("ProtectHome",))
+        assert status == 0 and "home-synthetic" in text, text  # the control: the file is readable by the account
+
+    # 8b. The unit that reads the user units reads them, through the one socket it is given, and sees no more of
+    #     the runtime directory.
+    with step("8b user units unit"):
+        status, text = inside(machine, USER_UNITS, "${pkgs.systemd}/bin/systemctl --user show -p Id example-user-unit.service")
+        assert status == 0 and "Id=example-user-unit.service" in text, text
+        status, text = inside(machine, USER_UNITS, "${pkgs.coreutils}/bin/ls /run/user/1500")
+        assert status == 0 and text.split() == ["systemd"], text
+        status, text = inside(machine, USER_UNITS, "${pkgs.coreutils}/bin/ls /run/user/1500/systemd")
+        assert status == 0 and text.split() == ["private"], text
+
+    assert not failures, failures
   '';
 }

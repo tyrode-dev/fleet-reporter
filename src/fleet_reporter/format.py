@@ -372,23 +372,21 @@ def check_document(doc: Any) -> list[Violation]:
 def check_fragment_data(section: str, data: Any, with_id: bool = False) -> list[Violation]:
     """Validate the data part of one fragment against its part of the schema.
 
-    `section` is `wireguard` or `tern`. A `tern` fragment is one host (without its id) and may
-    carry `units`: the user-scope unit states read by that host's collector.
+    `section` is `wireguard`, `tern` or `user-units`. A `tern` fragment is one host (without its id); a
+    `user-units` fragment is the user-scope unit states read by the unit that reads them.
     """
     c = _Check()
     if section == "wireguard":
         if c.obj(data, "", ("interfaces",)):
             check_wireguard_data(c, data["interfaces"], "/interfaces")
     elif section == "tern":
-        if isinstance(data, dict) and "units" in data:
-            rest = {k: v for k, v in data.items() if k != "units"}
+        check_tern_host(c, data, "", with_id=with_id)
+    elif section == "user-units":
+        if c.obj(data, "", ("units",)):
             check_units_data(c, data["units"], "/units")
             for i, unit in enumerate(data["units"] if isinstance(data["units"], list) else []):
                 if isinstance(unit, dict) and unit.get("scope") != "user":
                     c.add("bad-value", f"/units/{i}/scope")
-            check_tern_host(c, rest, "", with_id=with_id)
-        else:
-            check_tern_host(c, data, "", with_id=with_id)
     else:
         raise ValueError(section)
     return c.found

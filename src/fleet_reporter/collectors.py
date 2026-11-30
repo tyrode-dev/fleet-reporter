@@ -17,7 +17,7 @@ from typing import Any
 
 from . import units
 from .children import ChildResult, run_child
-from .config import TernConfig, WireguardConfig
+from .config import TernConfig, UserUnitsConfig, WireguardConfig
 from .format import LIMITS
 from .labels import looks_like_endpoint, over_budget, safe_label, version_word, window_word
 
@@ -27,7 +27,8 @@ MAX_CHILD_BYTES = 1024 * 1024
 # A key is 44 base64 characters or `(none)`. Only the shape is tested; the values are never kept.
 _KEY = r"[A-Za-z0-9+/]{43}=|\(none\)"
 HEADER_SHAPE = tuple(re.compile(p) for p in (_KEY, _KEY, r"[0-9]{1,5}", r"off|0x[0-9a-fA-F]{1,8}"))
-CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]{1,48})")
+#: The name is captured whole: the label filter examines all of it, and only then is it cut to the schema's length.
+CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]+)")
 
 
 class Unavailable(Exception):
@@ -157,14 +158,16 @@ async def tern(cfg: TernConfig) -> dict[str, Any]:
             host["sessions"] = listed[: LIMITS["sessions"]]
     except (ValueError, KeyError, TypeError):
         raise Unavailable from None
-    if cfg.user_units:
-        try:
-            props = await units.show(cfg.systemctl, list(cfg.user_units), user=True)
-            host["units"] = [units.entry(n, props[n], "user") for n in cfg.user_units]
-        except units.ShowError:
-            # The host's own answer stands; its user units are listed with every state unknown, not left out.
-            host["units"] = [units.unknown_entry(n, "user") for n in cfg.user_units]
     return host
+
+
+async def user_units(cfg: UserUnitsConfig) -> dict[str, Any]:
+    """The declared user units' states. Unreadable: listed with every state unknown, never left out."""
+    try:
+        props = await units.show(cfg.systemctl, list(cfg.user_units), user=True)
+        return {"units": [units.entry(n, props[n], "user") for n in cfg.user_units]}
+    except units.ShowError:
+        return {"units": [units.unknown_entry(n, "user") for n in cfg.user_units]}
 
 
 def _version(result: ChildResult) -> str:
@@ -197,3 +200,7 @@ def run_wireguard(config_path: str) -> int:
 
 def run_tern(config_path: str) -> int:
     return _emit(lambda: tern(TernConfig.load(config_path)))
+
+
+def run_user_units(config_path: str) -> int:
+    return _emit(lambda: user_units(UserUnitsConfig.load(config_path)))

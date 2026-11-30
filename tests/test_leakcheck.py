@@ -1,13 +1,15 @@
 """The inventory grammar, the leak check, and the command that reads their journal lines."""
 
+import contextlib
 import io
 import json
+import unittest.mock
 import sys
 import unittest
 from pathlib import Path
 
 import support
-from fleet_reporter import inventory, leakcheck, rehearsal, result
+from fleet_reporter import collectors, format, inventory, leakcheck, rehearsal, result
 
 KEY_A = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 KEY_B = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
@@ -87,7 +89,8 @@ class Grammar(unittest.TestCase):
         self.assertIn("2001:0db8:0000:0000:0000:0000:0000:0005", inventory.spellings(V6))
         self.assertEqual(inventory.address_needles("0.0.0." + "0"), [])
         self.assertEqual(inventory.address_needles(COLONS), [])
-        self.assertEqual(inventory.key_needles(KEY_A), [KEY_A[:-1]])
+        self.assertIn(KEY_A[:-1], inventory.key_needles(KEY_A))
+        self.assertIn(KEY_A, inventory.key_needles(KEY_A))
 
 
 class Machine:
@@ -187,8 +190,83 @@ class Check(unittest.TestCase):
     def test_an_ipv6_address_is_found_in_its_expanded_spelling(self):
         with support.tmpdir() as d:
             m = Machine(Path(d), **{"allowed-ips": f"wg-a\t{KEY_A}\t{V6}/128\n"})
-            m.snapshot.write_text("2001:0db8:0000:0000:0000:0000:0000:0005")
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": "2001:0db8:0000:0000:0000:0000:0000:0005"}]}))
             self.assertEqual(tokens(m.line())["addresses.found"], "1")
+
+    def test_a_key_with_a_slash_is_found_in_the_form_the_label_filter_gives_it(self):
+        key = "A/" + "B" * 20 + "+" + "C" * 20 + "="  # `/` and `=` become `_` in a label
+        with support.tmpdir() as d:
+            m = Machine(Path(d), peers=f"wg-a\t{key}\n", **{"public-key": "", "endpoints": "", "allowed-ips": ""})
+            label = collectors.safe_label(key)
+            self.assertNotEqual(label, key)  # the collector really does change it
+            for text in (label, key, key[:-1], f"see {label}"):
+                with self.subTest(text=text):
+                    m.snapshot.write_text(json.dumps({"sessions": [{"name": text}]}))
+                    self.assertEqual(tokens(m.line())["keys.found"], "1", text)
+
+    def test_a_home_path_is_found_in_the_form_the_label_filter_gives_it(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.homes = ("/srv/example-tern",)
+            for text in (collectors.safe_label("/srv/example-tern"), "in /srv/example-tern/x", "_srv_example-tern"):
+                with self.subTest(text=text):
+                    m.snapshot.write_text(json.dumps({"sessions": [{"name": text}]}))
+                    self.assertEqual(tokens(m.line())["homes.found"], "1", text)
+
+    def test_every_form_the_collector_can_emit_is_among_the_needles(self):
+        for needle in (KEY_A, "A/" + "B" * 41 + "=", "/srv/a b/c=d", "x" * 80 + "/y"):
+            forms = inventory.label_forms(needle)
+            self.assertIn(collectors.safe_label(needle) if len(needle) <= 48 else needle, forms + [needle])
+            self.assertIn(format.normalise_label(needle), forms)  # the normalisation, cut to the label's length
+
+    def test_a_scoped_endpoint_is_read_and_never_crashes_the_check(self):
+        scoped = "fe80" + COLONS + "1"
+        with support.tmpdir() as d:
+            m = Machine(Path(d), endpoints=f"wg-a\t{KEY_A}\t[{scoped}%eth1]:51820\n")
+            t = tokens(m.line())
+            self.assertEqual((t["result"], t["endpoints.checked"]), ("pass", "2"))
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": scoped}]}))
+            self.assertEqual(tokens(m.line())["endpoints.found"], "1")
+            self.assertNotIn("%eth1", " ".join(m.last))
+
+    def test_any_failure_is_one_fixed_line_and_never_a_traceback_or_a_value(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.line()  # writes the configuration the check will load
+            boom = RuntimeError("secret-value-9f3a")
+            for target in ("check", "items", "read_snapshot"):
+                with self.subTest(target):
+                    patched = unittest.mock.patch.object(leakcheck, target, side_effect=boom)
+                    with patched, contextlib.redirect_stderr(io.StringIO()) as err:
+                        out: list[str] = []
+                        code = leakcheck.run(str(m.root / "leak.json"), out.append)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(len(out), 1)
+                    self.assertEqual(tokens(out[0])["error"], "internal")
+                    self.assertNotIn("secret-value-9f3a", out[0] + err.getvalue())
+
+    def test_the_format_s_own_vocabulary_is_never_found(self):
+        # accounts named like the format's words must not make a clean snapshot fail
+        names = ("tern", "user", "host", "ok", "ab", "wireguard", "machine", "window", "success")
+        fixture = json.loads((support.ROOT / "fixtures" / "v1" / "valid" / "full-names.json").read_text())
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.accounts = names
+            m.snapshot.write_text(json.dumps(fixture))
+            t = tokens(m.line())
+            self.assertEqual((t["result"], t["accounts.found"], t["accounts.checked"]), ("pass", "0", str(len(names))))
+            # as a whole word in a text value it is found; inside a longer word it is not (a short needle)
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": "work as tern today"}]}))
+            self.assertEqual(tokens(m.line())["accounts.found"], "1")
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": "internal-tokens"}]}))
+            self.assertEqual(tokens(m.line())["accounts.found"], "0")
+
+    def test_a_json_key_is_never_searched(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.accounts = ("verdict",)
+            m.snapshot.write_text(json.dumps({"verdict": "fine"}))
+            self.assertEqual(tokens(m.line())["accounts.found"], "0")
 
     def test_an_unreadable_inventory_is_an_error_not_a_pass(self):
         for what in ("peers", "public-key", "endpoints", "allowed-ips"):
@@ -214,6 +292,13 @@ class Check(unittest.TestCase):
             m.snapshot.symlink_to(Path(d) / "wg.json")
             self.assertEqual(tokens(m.line())["snapshot"], "absent")
 
+    def test_a_snapshot_that_is_not_json_is_an_error_not_a_pass(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.snapshot.write_text("not json")
+            t = tokens(m.line())
+            self.assertEqual((t["result"], t["error"]), ("error", "snapshot"))
+
     def test_a_broken_configuration_still_says_so_in_one_line(self):
         with support.tmpdir() as d:
             (Path(d) / "c.json").write_text("{}")
@@ -226,7 +311,7 @@ class Check(unittest.TestCase):
             m = Machine(Path(d))
             m.line()
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 0)
-            m.snapshot.write_text("192.0.2.7")
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": "192.0.2.7"}]}))
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 1)
 
 

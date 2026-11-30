@@ -73,8 +73,8 @@ Every value above is a placeholder. No option has a default that names a machine
 | `signingKeyFile` | Required (except in rehearsal). Absolute path of the Ed25519 private key, PKCS#8 PEM (`openssl genpkey -algorithm ed25519`), written as a plain string (never interpolate a Nix path: that would copy the key into the store before the module can refuse it). Received as a path only and delivered to the sender with `LoadCredential=`; a non-canonical path, a path inside the store or one with string context is refused at evaluation. Its directory (at least two levels deep, `/run/secrets/fleet-status/` for instance), the top of the tree it sits in and the conventional `/run/secrets` are hidden from the sending unit (each once, each ignored when absent), so they hold the key and nothing the sender needs. Two units that would get the same id in the snapshot (a name and its `.service` spelling, names sharing their first 48 characters) are refused. The site's registry needs the raw public key: `openssl pkey -in KEY -pubout -outform DER \| tail -c 32 \| base64`. |
 | `sessionNames` | `counts-only` (default): sessions are a count, and a client that names itself through the relay is reported without a name. `names`: session names and such client-reported device labels are reported, normalised to the schema's character set, and nothing else about a session. |
 | `systemUnits` | System units whose state is reported (a name without a type suffix is a service). |
-| `userUnits` | User units whose state is reported; read by the one Tern host with `readsUserUnits = true`, the only host whose fragment may carry them, and exactly these units. They are always listed: with every state `unknown` when that host could not read them. |
-| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits` (the unit also reads the declared user units: `environment.XDG_RUNTIME_DIR` must be `/run/user/<uid>`; the unit keeps the home directories hidden and sees only that one directory, read-only, unless `readsHome` is set too; when the directory does not exist yet the unit still starts and the user units are reported `unknown`). |
+| `userUnits` | User units whose state is reported, and exactly these. They are read by their own small unit, `fleet-status-user-units`, which runs as the account of the one Tern host with `readsUserUnits = true`. They are always listed: with every state `unknown` when that unit could not read them (its failure is then a terminal event with the section `user-units`, and no error entry in the snapshot, which has no section for it). |
+| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits` (this account runs the user manager that owns the declared user units: `fleet-status-user-units` runs as it, and `environment.XDG_RUNTIME_DIR` must be `/run/user/<uid>`; the unit that runs the workspace program never sees that directory). |
 | `peerTable.wireguard` | Interface → peer public key → `{ name; alwaysOn; }`. The interfaces named here are the ones reported (at most 8, 64 peers each). A key not listed is reported as `unknown`. `alwaysOn` is the "declared always connected" flag: only such a peer can read as down. Keys stay in the unit that reads WireGuard; the snapshot carries names only. |
 | `peerTable.overlay` | Overlay address → peer name, to name the clients a Tern daemon reports. Never emitted. |
 | `denyAddresses` | Ranges the sending unit cannot reach besides link-local and multicast: the machine's overlay networks. |
@@ -83,17 +83,18 @@ The interval is fixed: 60 seconds (`OnBootSec=1min`, `OnUnitActiveSec=60s`, `Acc
 
 ### What the module adds
 
-Four services, one timer, a group `fleet-status` and a tmpfiles rule `d /run/fleet-status 0750 root fleet-status -`. It restarts nothing that exists: the units are only started by the timer, `restartIfChanged` is off on all of them, and a check evaluates a system with and without the module and compares every unit file. The one existing unit whose definition changes is `systemd-tmpfiles-resetup.service`, which NixOS re-runs by itself whenever the set of tmpfiles rules changes, so that the new directory exists; a reviewed preview of the machine's configuration shows that line.
+Five services (six in rehearsal: the leak check), one timer, a group `fleet-status` and a tmpfiles rule `d /run/fleet-status 0750 root fleet-status -`. It restarts nothing that exists: the units are only started by the timer, `restartIfChanged` is off on all of them, and a check evaluates a system with and without the module and compares every unit file. The one existing unit whose definition changes is `systemd-tmpfiles-resetup.service`, which NixOS re-runs by itself whenever the set of tmpfiles rules changes, so that the new directory exists; a reviewed preview of the machine's configuration shows that line.
 
 | Unit | Runs as | May | May not |
 |---|---|---|---|
 | `fleet-status-wireguard` | dynamic user, ambient `CAP_NET_ADMIN` only | ask the kernel for WireGuard state over netlink | open an IP socket (`IPAddressDeny=any`, `AF_NETLINK AF_UNIX`); take any input |
-| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket; the carrier also `systemctl --user show` | use the network; hold a capability; write anywhere |
+| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network; hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets) |
+| `fleet-status-user-units` (when `userUnits` is set) | the carrier account | run this repository's code and `systemctl --user show`, through the one socket `/run/user/<uid>/systemd/private`, which it can use to talk to **that account's user manager** (and so, in principle, to start units there: it runs no workspace program and nothing else of the program's, and has no network) | use the network; see any other file of the runtime directory or any home directory |
 | `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments and `systemctl show`; sign with the credential; post over HTTPS | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key |
 | `fleet-status.timer` | | start the sender every 60 s | |
-| `fleet-status-leak-check` (rehearsal only) | root, `CAP_NET_ADMIN` only, started by the sender when it ends | read the tunnel's state and the snapshot in the sender's runtime directory; write that directory | use the network; write elsewhere; see the secrets, user runtime and fragment directories |
+| `fleet-status-leak-check` (rehearsal only) | the sender's dynamic user, ambient `CAP_NET_ADMIN` only, started by the sender when it ends | read the tunnel's state and the snapshot in the sender's runtime directory; write that directory | use the network; write elsewhere; read a file only root can read; see the secrets, user runtime and fragment directories. It can still change the tunnel: the kernel asks for the same capability to read it (as for the tunnel collector) |
 
-All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute` and `SystemCallFilter=@system-service`. Beside each setting, `nix/module.nix` says what evidence it rests on:
+All the services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute` and `SystemCallFilter=@system-service`. Beside each setting, `nix/module.nix` says what evidence it rests on:
 
 | Evidence | Settings |
 |---|---|
@@ -105,6 +106,8 @@ All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges
 ### Hand-off and failures
 
 A collector never writes a file: systemd opens `/run/fleet-status/<section>.json` as the collector's standard output before dropping privileges. The sender treats each fragment as untrusted input: it opens it relative to the directory without following links and without blocking, refuses anything that is not a regular file, reads at most 16 KiB, takes the section from the file name, and validates the content against its part of the schema; peer names must be in the table (or `unknown`). A fragment older than 150 s makes its section `stale`.
+
+The fragments are `wireguard.json`, `tern-<id>.json` and, when `userUnits` is set, `user-units.json` (written by `fleet-status-user-units`; a Tern fragment may not carry `units`).
 
 Every unsuccessful part of a run ends as one journal line and nothing more: `evt=fleet.collector.terminal stage=<stage> reason=<reason> section=<section|sender>`, with the stage and reason from a closed list, and for a failed section the same pair is its entry in `errors`.
 
@@ -175,15 +178,19 @@ The published label pattern (`[A-Za-z0-9 ._:@+-]{1,48}`) accepts a string such a
 - reads as an IPv4 or IPv6 address anywhere in it, whatever punctuation surrounds it; or
 - reads as an **endpoint**, a host and a port: letters, digits, dots and hyphens with at least one letter (any number of labels), directly followed by a colon and two to five digits, 10 to 65535, with no leading zero, not followed by a letter or digit. Every host is examined, so a rejected candidate never hides one that overlaps it (`x:70000.b:80`), and the whole string is examined before it is cut to 48 characters. `word:25` is reduced on purpose (it cannot be told from a host named `word` on port 25); `10:30:45`, `key:value`, `Note: 443`, `x:5` and `ratio 1:25` are kept.
 
-**Inspection budget.** Only the first 256 characters of a value are ever examined, and a value longer than that is not cut: it is reduced whole to `_` (a session name, and a claimed principal alike). So a colon beyond the examined part can never let a host prefix through, and the work on a daemon-supplied string is bounded. The scan for an endpoint is linear in the input.
+**Inspection budget.** A value of 256 characters or fewer is examined whole. A value longer than that is **not examined at all**: it is reduced whole to `_` (a session name, and a claimed principal alike). So a colon beyond the examined part can never let a host prefix through, and the work on a daemon-supplied string is bounded. The scan for an endpoint is linear in the input.
 
-**Claimed device labels.** A claimed label comes only from a principal of the form `tern@<name>` (name of up to 48 letters, digits, dots, underscores and hyphens). What each form produces:
+**Claimed device labels.** A claimed label comes only from a principal of the form `tern@<name>` (a name of letters, digits, dots, underscores and hyphens: captured whole, examined whole, and only then cut to 48 characters). What each form produces:
 
 | Principal | Peer in the snapshot |
 |---|---|
 | `user@host`, `user@host:443` (not the `tern@` form) | none: no peer is recorded |
 | `tern@phone-x` | `phone-x`, source `claimed` |
 | `tern@db:443` (the whole principal is a host and a port) | `_`, source `claimed`: reduced whole, because the host would otherwise be sent without its port |
+| `tern@` followed by a name that ends in an address or an endpoint, of any length up to the budget (`tern@xxxxxxxx…192.0.2.77`) | `_`, source `claimed`: the whole name is examined before it is cut |
+| `xtern@phone`, `user@h tern@phone` (the pattern is not anchored) | `phone`, source `claimed` |
+| `tern@db:0443` (a port with a leading zero is not a port) | `db`, source `claimed` |
+| `tern@` and more than 48 letters, digits, dots, underscores or hyphens | the first 48 characters, source `claimed` |
 | a `tern@` principal longer than 256 characters | `_`, source `claimed` |
 
 **Three distinct guards on a peer name** (each stands alone; none is a subset of another):
@@ -218,14 +225,27 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 
 The module has two states. Both run the same units, with the same accounts, sandboxes and timer.
 
+```nix
+{
+  services.fleet-status = {
+    enable = true;
+    rehearsal = true;
+    host = "machine-1";
+    ternHosts.host-a = { user = "example-tern"; binary = "/path/to/tern"; };
+    # endpoint, keyId and signingKeyFile may stay unset in rehearsal
+  };
+  services.resolved.enable = false; # rehearsal refuses a machine that runs systemd-resolved (see below)
+}
+```
+
 | | Normal operation (`rehearsal = false`, the default) | Rehearsal (`rehearsal = true`) |
 |---|---|---|
-| Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId`, `signingKeyFile` may be unset) |
-| Sender's network | IPv4, IPv6 and the system bus; link-local, multicast and `denyAddresses` refused | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`. Sending is impossible, not skipped |
-| Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged. A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
-| Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only as `/run/fleet-status-rehearsal/snapshot.json` (mode 0600, replaced at each run) until the leak check has read it and removed it |
-| Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below |
-| Extra | nothing | the unit `fleet-status-leak-check` (root, sandboxed, no network) and the command `fleet-status-rehearsal-result` |
+| Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId` and `signingKeyFile` may be unset) |
+| Sender's network | IPv4, IPv6 and the system bus; link-local, multicast and `denyAddresses` refused | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, and the name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
+| Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged, no core dump (`LimitCORE=0`). A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
+| Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only in the sender's runtime directory (`/run/private/fleet-status-rehearsal/snapshot.json`, reached as `/run/fleet-status-rehearsal/`; mode 0600, replaced at each run) until the leak check has read it and removed it |
+| Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below; nothing on standard error |
+| Extra | nothing | the unit `fleet-status-leak-check` and the command `fleet-status-rehearsal-result` |
 
 ### Reading the result
 
@@ -237,26 +257,83 @@ fleet-status-rehearsal-result
 
 It changes nothing. It prints `rehearsal: PASSED` and exits 0 when every one of these holds for the latest run, and otherwise prints `rehearsal: NOT PASSED` with one plain sentence per problem and exits 1 (exit 2: the journal could not be read):
 
-- every collector ran and every section (`wireguard`, `services`, `tern`) is `ok`; a collector that failed shows as its section in error with the `stage.reason` code (`collect.timeout`, `collect.exit-failure`, `collect.unavailable`, `collect.no-output`, `handoff.*`);
+- every section (`wireguard`, `services`, `tern`) is `ok`; a collector that failed shows as its section in error with its `stage.reason` code;
 - the snapshot is valid (`schema=valid`) and its signature verified (`signature=verified`);
 - the leak check found nothing (`found=0` for each class) and could read its inventory and the snapshot;
 - the declared user units were positively read (`userunits.read` equals `userunits`).
 
-The lines behind it are written by the units themselves (`journalctl -u fleet-status-send -u fleet-status-leak-check`). Every token is a word from a closed list or a number: no name, label, address or key a collector controls ever appears.
+The lines behind it are written by the units themselves (`journalctl -u fleet-status-send -u fleet-status-leak-check`). Every token is a word from a closed list or a number: no name, label, address or key a collector controls ever appears, and neither unit writes anything to standard error.
 
 ```
 fleet-status-rehearsal v1 verdict=pass schema=valid signature=verified size=<bytes> wireguard=ok services=ok tern=ok interfaces=<n> peers=<n> hosts=<n> sessions=<n> units=<n> userunits=<n> userunits.read=<n> errors=<n> [error.<stage>.<reason>=<n> ...]
 fleet-status-leak-check v1 result=pass snapshot=present error=none keys.checked=<n> keys.found=0 endpoints.checked=<n> endpoints.found=0 addresses.checked=<n> addresses.found=0 accounts.checked=<n> accounts.found=0 homes.checked=<n> homes.found=0
 ```
 
-The leak check reads what the machine knows must never appear: the tunnel's peer keys and its own key (`wg show all peers` and `public-key`), their endpoints and allowed addresses, the keys, overlay addresses and endpoint host of the configuration, and the collectors' accounts and home directories. It searches the snapshot for each (a key without its padding; an address in each spelling; case-insensitively) and reports counts per class, never the item. A row of the tunnel's output that does not fit the grammar (family, prefix, brackets, port range) makes the whole inventory unusable and the check says `result=error error=inventory` instead of passing.
+`sessions` is 0 in the default `counts-only` mode, which carries no session names.
+
+### Every code, and what to do
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `verdict=pass` / `fail` | the sender built a valid snapshot, signed it and verified its own signature (`pass`), or could not | on `fail` read `schema` and `signature` below |
+| `schema=valid` | the snapshot passed the format's validator | |
+| `schema=invalid code=<c>` | the validator refused the snapshot for the rule `<c>` (the rule's name, from the format's closed list) | the assembly broke a rule of the format: report the code; nothing was signed or kept |
+| `schema=oversize` | the snapshot is over 64 KiB | too many units, sessions or peers for the format's limit: reduce what is reported |
+| `schema=not-built` (with `signature=not-made size=0`) | the sender failed before it had a snapshot; the text of the failure is deliberately not written | a defect of the sender: report it with `systemctl status fleet-status-send` (no value is in it) |
+| `signature=verified` | the sender verified its own signature with the throwaway key | |
+| `signature=unverified` | the signature did not verify | `openssl` did not behave as expected on this machine: report it |
+| `signature=failed` | the throwaway key could not be made or used (`openssl` missing, runtime directory not writable) | check the sender's runtime directory and `openssl` |
+| `signature=not-made` | the snapshot was refused before signing | see `schema` |
+| `wireguard=` / `services=` / `tern=` `ok` / `stale` / `error` | the section's status in the snapshot; `stale` is a fragment older than the freshness window | `error`: see `error.<stage>.<reason>`; `stale`: a collector did not run in time |
+| `error.collect.timeout` | the collector's own child or the unit's start timeout ran out (a hung daemon) | check the daemon the collector asks |
+| `error.collect.exit-failure` | the collector's unit failed (for the Tern collectors on the real machine: the binary under the sandbox, the memory write-execute rule or the system-call filter) | `journalctl -u fleet-status-tern-<id>`; record the outcome (below) |
+| `error.collect.unavailable` | the collector ran and said it had no answer (the daemon's socket is missing or it answered malformed) | check that the daemon runs as that account and that `environment` names its socket |
+| `error.collect.no-output` | no fragment was found | the unit did not run, or its output file is missing |
+| `error.handoff.*` | the sender refused a fragment (`oversize`, `not-regular-file`, `invalid`, `unknown-peer-name`) | `unknown-peer-name`: a peer the table does not name reached a named field; add it to `peerTable` |
+| `userunits.read` below `userunits` | the unit that reads user units could not read some or all (`unknown` states): the account's user manager is not running, or its socket is absent | `systemctl --user -M <account>@ status`; the units come out `unknown`, never absent |
+| `result=pass` / `fail` / `error` | the leak check found nothing / found something / could not decide | on `fail` see the class below; on `error` see `error=` |
+| `<class>.found=<n>` (`keys`, `endpoints`, `addresses`, `accounts`, `homes`) | `<n>` items of that class are in the snapshot in a form the check covers (below) | **a real finding**: a secret or an inventory item reached a label. Find which field carries it (the check never prints the item) and fix the source before normal operation |
+| `error=inventory` | the tunnel's output (`wg show all ...`) did not fit the grammar, or could not be read | report the class of the failing row, not its content |
+| `error=snapshot` | no snapshot, or it is not a document | the sender did not pass (see its line) |
+| `error=config` | the unit's configuration is unreadable | rebuild |
+| `error=internal` | any other failure of the check; no detail is written | report it |
+| `snapshot=absent` | the check found no snapshot (the sender did not run or did not pass) | see the sender's line |
+
+### What the leak check covers, and what a PASS therefore claims
+
+It reads what the machine knows must never appear: the tunnel's peer keys and its own key (`wg show all peers` and `public-key`), their endpoints and allowed addresses, the keys, overlay addresses and endpoint host of the configuration, and the collectors' accounts and home directories. It searches the **text fields of the snapshot** (every `name`, and the daemon's `version`; never a key of the document, and never a status word, which belongs to the format's own vocabulary or is declared by the module) for each item.
+
+| Transformation | Covered? |
+|---|---|
+| the item as written | yes |
+| the item as the label filter writes it (every character a label cannot carry becomes `_`: a key's `/` and `=`, a path's `/`) | yes, and the first 48 characters of that |
+| upper and lower case | yes (both sides are lower-cased) |
+| a key with and without its `=` padding | yes |
+| an address in its compressed and exploded spelling | yes |
+| a link-local endpoint with its interface (`%name`) | yes (the scope is not part of the address) |
+| a short item (under 12 characters, an account's name) | only as a whole word: `ok` is not found inside `token` |
+| an item inside a longer run of letters (a long item) | yes, for items of 12 characters or more |
+| an item split over two fields, or over a word boundary | **no** |
+| part of an item (a prefix of a key, a few octets of an address, a parent directory of a home) | **no** |
+| other encodings (hex, base64 of the item, URL escapes) | **no** |
+| an address inside an allowed range other than the range's own network address | **no** |
+| fields other than `name` and `version` | **no** (they carry no text a daemon chooses) |
+
+A PASS says: none of the items listed, in the forms marked yes, is in those fields of this snapshot. It says nothing more.
+
+### What the sender can still reach in rehearsal
+
+Nothing on a network: no address family but the local socket, no address. A name lookup from the sandbox would make the system's name-service daemon (or the resolver) send a DNS query for it, so those sockets are masked (`/run/nscd`, `/run/systemd/resolve`, `/var/lib/sss`; a path that does not exist is ignored); the virtual-machine test shows a lookup from inside the unit's own sandbox produces no query, and that the same lookup without the masks does. What stays reachable, because the sender needs it:
+
+- the **journal** (it writes its one line);
+- the **system bus**, for `systemctl show` of the collectors and of the declared system units. Through the bus the sender could ask any service that answers there. A running `systemd-resolved` would answer name lookups, which would send a DNS query: rehearsal therefore refuses, at evaluation, a machine with `services.resolved.enable = true`. Other services on the bus are not enumerated: the sender runs no code but this repository's, and it never calls the bus except to read unit states.
 
 ### From rehearsal to normal operation
 
 1. Create the signing key on the machine, outside the repository and the store, in a directory of its own at least two levels deep; register its public half with the site.
 2. Set `endpoint`, `keyId` and `signingKeyFile`, and set `rehearsal = false` (or remove it); rebuild and switch.
 3. The next run signs with that key and posts. A missing key is reported once per run as `evt=fleet.collector.terminal stage=sign reason=key-missing section=sender`; a refused post as `stage=send reason=rejected`.
-4. The leak check and `fleet-status-rehearsal-result` are gone with rehearsal. Going back to rehearsal removes the endpoint from the sender's reach again.
+4. The leak check and `fleet-status-rehearsal-result` are gone with rehearsal.
 
 ### What only the real machine can show
 
@@ -264,20 +341,26 @@ Everything the virtual-machine test and the checks can prove is proved there (be
 
 | What | Shown by |
 |---|---|
-| The real Tern binary runs under `MemoryDenyWriteExecute` and the `@system-service` filter | the `tern` section is `ok` and `hosts` equals the number of hosts; otherwise `error.collect.exit-failure` or `error.collect.unavailable` for that section. Record the outcome here, or drop the setting from the Tern collectors with the reason |
-| The real user manager supplies the declared user units | `userunits.read` equals `userunits`; a lower count means the carrier could not read them (`unknown` rows) |
-| The tunnel collector reads the real interfaces and names the peers | `wireguard=ok`, `interfaces` and `peers` match the table; an unlisted peer is `unknown` in the snapshot |
+| The real Tern binary runs under `MemoryDenyWriteExecute` and the `@system-service` filter | `tern=ok` and `hosts` equal to the number of hosts; otherwise `error.collect.exit-failure` or `error.collect.unavailable`. Record the outcome here, or drop the setting from the Tern collectors with the reason |
+| The real user manager supplies the declared user units, and the real binary needs nothing of its runtime directory | `userunits.read` equals `userunits`; and `tern=ok` (the workspace program's unit no longer sees `/run/user/<uid>`: if the binary needs a socket there, it fails with `error.collect.unavailable`) |
+| The tunnel collector reads the real interfaces and names the peers | `wireguard=ok`, `interfaces` and `peers` match the table |
 | The snapshot of the real machine is complete and valid | `schema=valid`, `size` below the 64 KiB limit, `errors=0` |
-| The real inventory never reaches the snapshot | `result=pass` and every `found=0` on the real tunnel's keys, endpoints and allowed addresses and the real accounts and home directories; `error=inventory` means the real `wg show` output did not fit the grammar (report the class, not the output) |
-| The sender needs no network in rehearsal on the real machine | `verdict=pass signature=verified` with the sender's address families reduced to the local socket |
-| The masks over the key's directory do not stop the unit from starting | the sender runs at all in rehearsal with the configured `signingKeyFile` set (its directory masked with a leading `-`, ignored if absent) |
-| Name resolution of the real endpoint, the `SetCredential=` default with an absent key, and the real key | only normal operation shows these: the first normal run's `evt=...stage=send reason=network` (resolution) or `stage=sign reason=key-missing` |
+| The real inventory is not in the snapshot, in the forms covered | `result=pass` and every `found=0` on the real tunnel's keys, endpoints and allowed addresses and the real accounts and home directories; `error=inventory` means the real `wg show` output did not fit the grammar |
+| The sender needs no network in rehearsal on the real machine, and starts with the name-service socket hidden | `verdict=pass signature=verified` |
+| The masks over the key's directory do not stop the unit from starting | the sender runs at all in rehearsal with the configured `signingKeyFile` set |
+| Name resolution of the real endpoint, the `SetCredential=` default with an absent key, and the real key | only normal operation shows these: the first normal run's `stage=send reason=network` (resolution) or `stage=sign reason=key-missing` |
 
 ### The virtual-machine test
 
-`nix build .#rehearsal-vm-test` boots two guests with the module in rehearsal mode, a synthetic tunnel interface (documentation addresses, repeated-byte keys), a stub workspace program, accounts (one with a user manager and a user unit) and a secrets directory, and asserts from the journal and from inside the real units' sandboxes: a passing rehearsal; a hung collector (its section is an error, the rest intact); a planted leak (a peer named like a key) caught by class and count; that the sender cannot open a network connection (address-family filter and address rule each alone and together, with a positive control); that the tunnel collector cannot open a network connection yet reads the tunnel and cannot read the secrets directory; that the sender can read neither the tunnel nor the secrets directory; that the leak check cannot write outside its runtime directory, cannot reach the network or the secrets directory; and that the carrier of user units sees its own runtime directory and no home. It is a package, not a check, because it needs a machine that can run virtual machines: `nix flake check` only evaluates it (`vm-test-evaluates`).
+`nix build .#rehearsal-vm-test` boots two guests with the module in rehearsal mode (the first with the default `counts-only` mode, the second with `names`), a synthetic tunnel interface (documentation addresses, repeated-byte keys), a stub workspace program, accounts (one with a user manager and a user unit), a resolver that logs the names it is asked, and a secrets directory. Every probe runs inside the sandbox of the real unit: the unit's whole `[Service]` section is given to a transient unit, minus its command, output file and runtime directory (and a control drops the property under test to show the probe works without it). It asserts from the journal and from those sandboxes:
 
-It does not show that a snapshot arrives signed at a receiver and verifies against the vectors: nothing is sent in rehearsal. That line belongs to normal operation; the signed bytes are checked against the published vectors by the `sender` check, and the rehearsal verifies its own signature.
+- a passing rehearsal in the default mode; a hung collector (its section is an error, the rest intact); a planted leak (a peer named like a key) caught by class and count; a collector whose unit start timeout is shorter than its child's, whose unit result is `timeout` and which the sender reports as `collect.timeout` (in a guest where starting the program takes longer than that on its own: the check shows the classification of the unit's result, not that the hang caused it);
+- the sender cannot open a network connection (address-family filter and address rule each alone and together), and a name lookup from its sandbox produces no query;
+- the tunnel collector cannot open a network connection yet reads the tunnel, and cannot read the secrets directory; the sender can read neither;
+- the leak check cannot read a file only root can read, cannot write outside its runtime directory, has no network and cannot see the secrets directory;
+- the unit that runs the workspace program cannot start a user unit, and neither it nor the unit that reads the user units sees a home directory; the latter reads the user units through its one socket and sees nothing else of the runtime directory.
+
+It is a package, not a check, because it needs a machine that can run virtual machines: `nix flake check` only evaluates it (`vm-test-evaluates`). It does not close work item W16 and is not presented as doing so. W16's own change still owes: a guest in normal mode with a stub HTTPS receiver that verifies the signature against the published vectors (nothing is sent in rehearsal; the signed bytes are checked against the vectors by the `sender` check, and the rehearsal verifies its own signature), and each hardening setting kept after the real Tern run exercised against the real binary.
 
 ## Maintaining
 

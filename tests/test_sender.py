@@ -20,7 +20,7 @@ FIXTURES = support.ROOT / "fixtures" / "v1"
 MANIFEST = json.loads((FIXTURES / "manifest.json").read_text(encoding="utf-8"))
 SKIPPED = ("valid/at-limits-wireguard.json", "valid/counter-integral-spelling.json")
 EVENT_RE = re.compile(
-    r"evt=fleet\.collector\.terminal stage=(\w+) reason=([a-z-]+) section=(sender|wireguard|services|tern\.[a-z0-9-]+)"
+    r"evt=fleet\.collector\.terminal stage=(\w+) reason=([a-z-]+) section=(sender|wireguard|services|user-units|tern\.[a-z0-9-]+)"
 )
 
 
@@ -28,7 +28,7 @@ def fixture(stem: str) -> dict:
     return json.loads((FIXTURES / "valid" / f"{stem}.json").read_text(encoding="utf-8"))
 
 
-def load_machine(m: harness.Machine, doc: dict, *, carrier: str | None = None) -> None:
+def load_machine(m: harness.Machine, doc: dict) -> None:
     """Write the fragments and unit states that make the sender assemble `doc`."""
     m.host = doc["host"]
     m.now = float(calendar.timegm(time.strptime(doc["collectedAt"], "%Y-%m-%dT%H:%M:%SZ")))
@@ -44,13 +44,10 @@ def load_machine(m: harness.Machine, doc: dict, *, carrier: str | None = None) -
     states = {f"{u['id']}.service": harness.unit_state(u) for u in doc["services"]["units"] if u["scope"] == "system"}
     m.set_systemctl(states)
     m.fragment("wireguard.json", {"interfaces": doc["wireguard"]["interfaces"]})
-    carrier = carrier or (m.tern_hosts[-1] if m.tern_hosts else None)
-    m.carrier = carrier if user_units else None
+    if user_units:
+        m.fragment("user-units.json", {"units": user_units})
     for h in doc["tern"]["hosts"]:
-        body = {k: v for k, v in h.items() if k != "id"}
-        if h["id"] == carrier and user_units:
-            body["units"] = user_units
-        m.fragment(f"tern-{h['id']}.json", body)
+        m.fragment(f"tern-{h['id']}.json", {k: v for k, v in h.items() if k != "id"})
 
 
 def posted(stub: support.Stub) -> dict:
@@ -61,13 +58,13 @@ def posted(stub: support.Stub) -> dict:
 class AssemblyAgainstFixtures(unittest.TestCase):
     """Assembly and signing reproduce a published fixture from the fragments it implies."""
 
-    def run_fixture(self, stem: str, mode: str, tweak=None, carrier=None, expect_events=()):
+    def run_fixture(self, stem: str, mode: str, tweak=None, expect_events=()):
         with support.tmpdir() as d, support.Stub(Path(d)) as stub:
             root = Path(d) / "machine"
             root.mkdir()
             m = harness.Machine(root, session_names=mode)
             doc = fixture(stem)
-            load_machine(m, doc, carrier=carrier)
+            load_machine(m, doc)
             if tweak:
                 tweak(m)
             code, lines = m.run(stub)
@@ -118,10 +115,6 @@ class AssemblyAgainstFixtures(unittest.TestCase):
     def fixture_partial_tern_error(self, mode):
         def tweak(m):
             m.tern_hosts = ("host-a", "host-b")
-            m.carrier = "host-b"  # the failed host reads the user units: they are listed as unknown
-            body = json.loads((m.fragments / "tern-host-a.json").read_text())
-            body.pop("units", None)
-            m.fragment("tern-host-a.json", body)
             m.fragment("tern-host-b.json", {"error": "unavailable"})
 
         self.run_fixture(
@@ -346,27 +339,58 @@ class Hostile(unittest.TestCase):
         body = {k: v for k, v in next(h for h in self.doc["tern"]["hosts"] if h["id"] == host_id).items() if k != "id"}
         return {**body, **extra}
 
-    def test_a_host_that_is_not_the_carrier_cannot_report_user_units(self):
+    def expect_user_units_failure(self, stage: str, reason: str):
+        """The unit that reads user units failed: one terminal event, the declared units `unknown`, and no error
+        entry in the snapshot (the schema has no section for it); everything else arrives."""
+        code, lines = self.m.run(self.stub)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual([EVENT_RE.fullmatch(x).groups() for x in lines], [(stage, reason, "user-units")])
+        body = posted(self.stub)
+        self.assertEqual(fmt.validate_body(self.stub.requests[0]["body"]), [])
+        self.assertEqual(body["errors"], [])
+        user = [u for u in body["services"]["units"] if u["scope"] == "user"]
+        self.assertEqual([u["id"] for u in user], ["example-user-unit"])
+        self.assertEqual([u["active"] for u in user], ["unknown"])
+        self.assertEqual(body["services"]["status"], "ok")
+        return body
+
+    def test_a_tern_fragment_cannot_carry_user_units(self):
         self.m.fragment("tern-host-a.json", self.host_fragment("host-a", units=[self.user_unit()]))
         body = self.expect("tern.host-a", "handoff", "invalid")
-        # Only that fragment is refused: the other sections and the carrier's rows are intact.
+        # Only that fragment is refused: the other sections and the user units' own rows are intact.
         self.assertEqual([h["id"] for h in body["tern"]["hosts"]], ["host-b"])
         self.assertEqual([u["id"] for u in body["services"]["units"] if u["scope"] == "user"], ["example-user-unit"])
-        self.assertEqual(body["services"]["status"], "ok")
+        self.assertEqual([u["active"] for u in body["services"]["units"] if u["scope"] == "user"], ["active"])
 
-    def test_the_carrier_reports_exactly_the_declared_user_units(self):
+    def test_the_user_units_fragment_reports_exactly_the_declared_units(self):
         for units in ([self.user_unit("invented-service")], [self.user_unit(), self.user_unit("another")], []):
             with self.subTest(units=len(units)):
                 self.stub.requests.clear()
-                self.m.fragment("tern-host-b.json", self.host_fragment("host-b", units=units))
-                body = self.expect("tern.host-b", "handoff", "invalid")
-                self.assertEqual(
-                    [u["id"] for u in body["services"]["units"] if u["scope"] == "user"], ["example-user-unit"]
-                )
-                self.assertEqual([u["active"] for u in body["services"]["units"] if u["scope"] == "user"], ["unknown"])
+                self.m.fragment("user-units.json", {"units": units})
+                self.expect_user_units_failure("handoff", "invalid")
+
+    def test_a_user_units_fragment_of_another_scope_or_with_other_keys_is_refused(self):
+        for bad in (
+            {"units": [{**self.user_unit(), "scope": "system"}]},
+            {"units": [self.user_unit()], "hosts": []},
+            [self.user_unit()],
+        ):
+            with self.subTest(bad=str(bad)[:40]):
+                self.stub.requests.clear()
+                self.m.fragment("user-units.json", bad)
+                self.expect_user_units_failure("handoff", "invalid")
+
+    def test_a_failed_user_units_unit_is_a_classified_event_and_the_units_are_unknown(self):
+        base = json.loads((self.m.root / "systemctl.json").read_text())["units"]
+        self.m.set_systemctl({**base, "fleet-status-user-units.service": {"result": "timeout"}})
+        self.expect_user_units_failure("collect", "timeout")
+        self.stub.requests.clear()
+        self.m.set_systemctl(base)
+        self.m.fragment("user-units.json", {"error": "unavailable"})
+        self.expect_user_units_failure("collect", "unavailable")
 
     def test_a_user_unit_of_a_stale_fragment_makes_services_stale(self):
-        self.m.fragment("tern-host-b.json", self.host_fragment("host-b", units=[self.user_unit()]), age_s=200)
+        self.m.fragment("user-units.json", {"units": [self.user_unit()]}, age_s=200)
         code, lines = self.m.run(self.stub)
         self.assertEqual((code, lines), (0, []))
         self.assertEqual(posted(self.stub)["services"]["status"], "stale")
@@ -487,12 +511,6 @@ class Hostile(unittest.TestCase):
         code, lines = self.m.run(self.stub)
         self.assertEqual((code, lines), (0, []))
 
-    def test_a_carrier_that_answers_without_its_units_is_refused(self):
-        self.m.fragment("tern-host-b.json", self.host_fragment("host-b"))  # no `units` key at all
-        body = self.expect("tern.host-b", "handoff", "invalid")
-        # The declared units are still listed, as unknown, because the carrier's fragment was refused.
-        self.assertEqual([u["active"] for u in body["services"]["units"] if u["scope"] == "user"], ["unknown"])
-
     def test_the_transport_reserved_for_later_is_refused(self):
         bad = self.host_fragment("host-a")
         bad["clients"][0]["via"] = "fleet"
@@ -518,6 +536,7 @@ class Hostile(unittest.TestCase):
                     ("collect", "no-output", "wireguard"),
                     ("collect", "no-output", "tern.host-a"),
                     ("collect", "no-output", "tern.host-b"),
+                    ("collect", "no-output", "user-units"),  # an event only: no error entry in the snapshot
                 ]
             ),
         )

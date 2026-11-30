@@ -86,6 +86,50 @@ class Line(unittest.TestCase):
             self.assertEqual(tokens["hosts"], "1")  # the other host is intact
 
 
+class Modes(unittest.TestCase):
+    def test_the_default_counts_only_mode_rehearses_and_passes(self):
+        # `counts-only` is the module's default: a host has no `sessions` key, and the rehearsal must still pass
+        with support.tmpdir() as d:
+            m = harness.Machine(Path(d), session_names="counts-only")
+            doc = test_sender.fixture("counts-only")
+            self.assertTrue(all("sessions" not in h for h in doc["tern"]["hosts"]))
+            code, lines = rehearse(m, doc)
+            self.assertEqual(code, 0, lines)
+            tokens = rehearsal.parse_line(rehearsal.SENDER_PREFIX, lines[0])
+            self.assertEqual((tokens["verdict"], tokens["schema"], tokens["signature"]), ("pass", "valid", "verified"))
+            self.assertEqual(tokens["sessions"], "0")
+            self.assertEqual(tokens["hosts"], str(len(doc["tern"]["hosts"])))
+            self.assertTrue((m.runtime / "snapshot.json").exists())
+            self.assertEqual(rehearsal.judge(tokens, {**Judge.PASS_LEAK}, declared_user_units=False), [])
+
+    def test_a_host_without_sessions_is_counted_as_none(self):
+        doc = test_sender.fixture("counts-only")
+        self.assertEqual(rehearsal._doc_counts(doc)["sessions"], 0)
+
+
+class ExceptionPath(unittest.TestCase):
+    HOSTILE = "secret-9f3a\x1b[31m\nfleet-status-rehearsal v1 verdict=pass " + "A" * 70000
+
+    def test_whatever_the_exception_says_the_line_is_fixed_codes(self):
+        for where in ("assemble", "kept", "verify"):
+            with self.subTest(where), support.tmpdir() as d:
+                m = harness.Machine(Path(d))
+                target = {
+                    "assemble": (sender, "assemble"),
+                    "kept": (sender, "_keep_snapshot"),
+                    "verify": (sender, "verify"),
+                }[where]
+                with mock.patch.object(*target, side_effect=RuntimeError(self.HOSTILE)):
+                    code, lines = rehearse(m)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(lines), 1)
+                self.assertNotIn("secret-9f3a", lines[0])
+                self.assertNotIn("\x1b", lines[0])
+                self.assertLess(len(lines[0]), 200)
+                tokens = rehearsal.parse_line(rehearsal.SENDER_PREFIX, lines[0])
+                self.assertEqual((tokens["verdict"], tokens["schema"]), ("fail", "not-built"))
+
+
 class NothingSent(unittest.TestCase):
     def test_the_endpoint_is_never_contacted_and_the_post_is_never_built(self):
         with support.tmpdir() as d, support.Stub(Path(d)) as stub:

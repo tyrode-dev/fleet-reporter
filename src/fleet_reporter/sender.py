@@ -52,6 +52,10 @@ def tern_unit(host_id: str) -> str:
     return f"fleet-status-tern-{host_id}.service"
 
 
+def user_units_unit() -> str:
+    return "fleet-status-user-units.service"
+
+
 def _failure(stage: str, reason: str) -> Section:
     return Section("error", None, (stage, reason))
 
@@ -93,6 +97,11 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
     if fmt.check_fragment_data(kind, data):
         raise FragmentError("handoff", "invalid")
     allowed = cfg.inventory_names | {"unknown"}
+    if kind == "user-units":
+        # Exactly the declared units, in the declared order (a failure is `unknown` rows, never an omission).
+        if [u["id"] for u in data["units"]] != [units.unit_id(n) for n in cfg.user_units]:
+            raise FragmentError("handoff", "invalid")
+        return
     if kind == "wireguard":
         declared_interfaces = set(cfg.wireguard_interfaces)
         names = [i["name"] for i in data["interfaces"]]
@@ -106,15 +115,6 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
                 raise FragmentError("handoff", "unknown-peer-name")
         return
     if cfg.session_names == "counts-only" and "sessions" in data:
-        raise FragmentError("handoff", "invalid")
-    if "units" in data:
-        # Only the declared carrier may report user units, and exactly the declared ones.
-        declared = [units.unit_id(n) for n in cfg.user_units]
-        if host_id != cfg.user_unit_carrier or [u["id"] for u in data["units"]] != declared:
-            raise FragmentError("handoff", "invalid")
-    elif cfg.user_units and host_id == cfg.user_unit_carrier:
-        # A carrier that answered must carry the units it is declared to read (its failure is `unknown` rows, sent
-        # as such by the collector, never an omission).
         raise FragmentError("handoff", "invalid")
     if any(_address_shaped(label) or _endpoint_shaped(label) for label in _labels(data)):
         raise FragmentError("handoff", "invalid")
@@ -199,7 +199,11 @@ async def assemble(
     cfg: SenderConfig, now: float, mono: float | None = None
 ) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
     """The snapshot and the failures of this tick as `(stage, reason, section)`."""
-    collectors = [wireguard_unit(), *(tern_unit(h) for h in cfg.tern_hosts)]
+    collectors = [
+        wireguard_unit(),
+        *(tern_unit(h) for h in cfg.tern_hosts),
+        *([user_units_unit()] if cfg.user_units else []),
+    ]
     system_units = list(cfg.system_units)
     show_failure: str | None = None
     props: dict[str, dict[str, str]] = {}
@@ -218,6 +222,11 @@ async def assemble(
             h: load_section("tern", cfg, directory_fd, f"tern-{h}.json", props.get(tern_unit(h)), now, h)
             for h in cfg.tern_hosts
         }
+        user = (
+            load_section("user-units", cfg, directory_fd, "user-units.json", props.get(user_units_unit()), now)
+            if cfg.user_units
+            else None
+        )
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
@@ -235,15 +244,18 @@ async def assemble(
     if show_failure is None:
         entries = [units.entry(n, props[n], "system", mono) for n in system_units]
         services_status = "ok"
-        if cfg.user_units:
-            # The declared user units are always listed: read by the carrier, or `unknown` when it could not.
-            carrier = hosts.get(cfg.user_unit_carrier or "")
-            if carrier is not None and carrier.data and "units" in carrier.data:
-                entries += carrier.data["units"]
-                if carrier.status == "stale":
+        if user is not None:
+            # The declared user units are always listed: read by their own unit, or `unknown` when it could not.
+            if user.data is not None:
+                entries += user.data["units"]
+                if user.status == "stale":
                     services_status = "stale"
             else:
                 entries += [units.unknown_entry(n, "user") for n in cfg.user_units]
+            if user.failure:
+                # A terminal event only: the snapshot carries the `unknown` states, and no error entry (the schema
+                # has no section for this unit).
+                failures.append((*user.failure, "user-units"))
         doc["services"] = {"status": services_status, "units": entries}
     else:
         doc["services"] = {"status": "error", "units": []}
@@ -253,7 +265,7 @@ async def assemble(
     for host_id in cfg.tern_hosts:
         section = hosts[host_id]
         if section.data:
-            tern_hosts.append({"id": host_id, **{k: v for k, v in section.data.items() if k != "units"}})
+            tern_hosts.append({"id": host_id, **section.data})
         if section.failure:
             failures.append((*section.failure, f"tern.{host_id}"))
     statuses = {s.status for s in hosts.values()}
@@ -261,7 +273,11 @@ async def assemble(
         "status": "error" if "error" in statuses else "stale" if "stale" in statuses else "ok",
         "hosts": tern_hosts,
     }
-    doc["errors"] = [{"section": section, "stage": stage, "reason": reason} for stage, reason, section in failures]
+    doc["errors"] = [
+        {"section": section, "stage": stage, "reason": reason}
+        for stage, reason, section in failures
+        if section != "user-units"
+    ]
     return doc, failures
 
 
