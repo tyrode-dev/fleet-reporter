@@ -473,6 +473,17 @@ in
           message = "services.fleet-status.peerTable.wireguard: peer keys are WireGuard public keys (44 characters of base64).";
         }
         {
+          # An inventory name is sent as it is. One that reads as a host and a port (`build:25`) or as an address
+          # would be refused by the sender on every run, costing the whole section, so it cannot be configured.
+          # Stricter than the sender's own test on purpose: no colon at all, and no dotted quad.
+          assertion = lib.all (
+            n:
+            builtins.match ".*:.*" n == null
+            && builtins.match ".*[0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}.*" n == null
+          ) peerNames;
+          message = "services.fleet-status.peerTable: a peer name must not contain a colon or an IPv4 address: a name that reads as a host and a port (`build:25`) or as an address is never sent, and the sender would refuse the whole section on every run.";
+        }
+        {
           assertion = !(lib.elem "unknown" peerNames);
           message = "services.fleet-status.peerTable: the name `unknown` is reserved for keys the table does not list.";
         }

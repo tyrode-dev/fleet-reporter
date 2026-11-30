@@ -243,6 +243,13 @@ in
         ) (lib.range 1 9)
       );
     })
+    (bad "peer-name-shaped-like-an-endpoint-overlay" { peerTable.overlay."192.0.2.11" = "build:25"; })
+    (bad "peer-name-shaped-like-an-endpoint-tunnel" {
+      peerTable.wireguard.wg-a."AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=" = {
+        name = "db.example.test:5432";
+      };
+    })
+    (bad "peer-name-with-an-address" { peerTable.overlay."192.0.2.11" = "peer-192.0.2.7"; })
     (bad "reserved-peer-name" { peerTable.overlay."192.0.2.11" = "unknown"; })
     (bad "peer-key-not-a-key" {
       peerTable.wireguard.wg-a.nope = {

@@ -166,6 +166,30 @@ The site's check compares that digest with the one it recorded and fails when th
 
 A change that a receiver could notice is a new tag and an entry in `CHANGELOG.md`.
 
+### The reporter's own label rule (stricter than the published pattern)
+
+The published label pattern (`[A-Za-z0-9 ._:@+-]{1,48}`) accepts a string such as `localhost:443`; a receiver that refuses endpoints would reject the whole snapshot. This is therefore a rule of the **reporter**, not of the format, and nothing under `schema/` or `fixtures/` carries it. In names mode the reporter reduces a label to `_` when it:
+
+- reads as an IPv4 or IPv6 address anywhere in it, whatever punctuation surrounds it; or
+- reads as an **endpoint**, a host and a port: letters, digits, dots and hyphens with at least one letter (any number of labels), directly followed by a colon and two to five digits, 10 to 65535, with no leading zero, not followed by a letter or digit. Every host is examined, so a rejected candidate never hides one that overlaps it (`x:70000.b:80`), and the whole string is examined before it is cut to 48 characters. `word:25` is reduced on purpose (it cannot be told from a host named `word` on port 25); `10:30:45`, `key:value`, `Note: 443`, `x:5` and `ratio 1:25` are kept.
+
+**Inspection budget.** Only the first 256 characters of a value are ever examined, and a value longer than that is not cut: it is reduced whole to `_` (a session name, and a claimed principal alike). So a colon beyond the examined part can never let a host prefix through, and the work on a daemon-supplied string is bounded. The scan for an endpoint is linear in the input.
+
+**Claimed device labels.** A claimed label comes only from a principal of the form `tern@<name>` (name of up to 48 letters, digits, dots, underscores and hyphens). What each form produces:
+
+| Principal | Peer in the snapshot |
+|---|---|
+| `user@host`, `user@host:443` (not the `tern@` form) | none: no peer is recorded |
+| `tern@phone-x` | `phone-x`, source `claimed` |
+| `tern@db:443` (the whole principal is a host and a port) | `_`, source `claimed`: reduced whole, because the host would otherwise be sent without its port |
+| a `tern@` principal longer than 256 characters | `_`, source `claimed` |
+
+**Three distinct guards on a peer name** (each stands alone; none is a subset of another):
+
+1. The module refuses, at evaluation and naming `services.fleet-status.peerTable`, ANY peer name of the machine's own configuration that contains a colon, and any that contains an IPv4 dotted quad (a name there is sent as it is).
+2. The collector reduces a daemon-supplied label to `_` when it reads as an address or as an endpoint (a host and a port), or exceeds the inspection budget.
+3. The sender, independently, refuses a fragment whose label reads as an address or as an endpoint. It does not refuse every colon: `10:30:45`, `key:value` and `x:5` pass it.
+
 ## The signature
 
 The signed bytes are those of `socle.ingest/v1` (the format identifier, the audience, the key id, the timestamp as decimal text, each followed by a line feed, then the raw body). `vectors/socle-ingest-v1.json` is a verbatim copy of the published signature test vectors of the signed-ingest format, as used by the receiver's reference verifier, with its description in `vectors/SOURCE` and its hash in `vectors/SHA256SUMS`. Their key pair was generated once and its private half discarded, so this repository holds public halves only: the checks build the signed bytes with the sender's code and compare them with every case, verify every recorded signature with the public half (valid cases verify, every invalid case does not), and verify signatures the sender makes with a throwaway key at run time over the same construction. What is not proven: that the sender, given the vectors' private key, reproduces the vectors' signatures byte for byte (that key no longer exists).

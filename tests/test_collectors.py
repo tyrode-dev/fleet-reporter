@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import time
 import subprocess
 import sys
 import unittest
@@ -414,6 +415,50 @@ class Tern(unittest.TestCase):
         )
         self.assertEqual([s["name"] for s in self.hostile(sessions)["sessions"]], ["_", "_"])
         self.assertEqual(self.hostile(claimed)["clients"][1]["peer"], {"name": "_", "source": "claimed"})
+
+    def test_a_host_and_a_port_as_a_session_name_never_reaches_the_fragment(self):
+        def endpoint(i):
+            i["sessions"][0]["name"] = "localhost:443"
+            i["sessions"][1]["name"] = "see db.example.test:5432."
+
+        out = self.hostile(endpoint)
+        self.assertEqual([s["name"] for s in out["sessions"]], ["_", "_"])
+        text = json.dumps(out)
+        for leak in ("localhost", "443", "db.example", "5432"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+        # A name that merely has a colon and digits in another form is kept.
+        kept = self.hostile(lambda i: i["sessions"][0].update(name="standup 10:30:45 notes"))
+        self.assertEqual(kept["sessions"][0]["name"], "standup 10:30:45 notes")
+
+    def test_a_claimed_principal_that_is_a_host_and_a_port_is_reduced_whole(self):
+        def principal(text):
+            def mutate(i):
+                i["clients"][1]["identity"]["hops"][0]["principal"] = text
+
+            return self.hostile(mutate)["clients"][1]["peer"]
+
+        # The host of such a principal is never emitted, not even without its port.
+        for text in ("tern@localhost:443", "tern@node.example.test:8080", "tern@" + "n" * 60 + ":443"):
+            with self.subTest(text=text):
+                self.assertEqual(principal(text), {"name": "_", "source": "claimed"})
+                self.assertNotIn("node", json.dumps(principal(text)))
+        # A principal longer than the inspection budget is reduced whole, its colon wherever it lies.
+        for text in ("tern@" + "a" * 300, "tern@" + "a" * 250 + ":443", "tern@" + "a" * 40 + "." * 5000 + ":443"):
+            with self.subTest(length=len(text)):
+                self.assertEqual(principal(text), {"name": "_", "source": "claimed"})
+        # The check on the claimed path is bounded work: a long principal of plain text does not cost more than a short one.
+        started = time.monotonic()
+        principal("tern@" + "a" * 65536)
+        self.assertLess(time.monotonic() - started, 1.0)
+        # A device label that is not an endpoint is kept.
+        self.assertEqual(principal("tern@phone-x"), {"name": "phone-x", "source": "claimed"})
+        self.assertEqual(principal("tern@phone-x:9"), {"name": "phone-x", "source": "claimed"})
+
+    def test_overlapping_candidates_are_reduced_in_a_session_name(self):
+        for text in ("x:70000.b:80", "word:65536-host:25", "x:99999-test:10"):
+            out = self.hostile(lambda i, t=text: i["sessions"][0].update(name=t))
+            self.assertEqual(out["sessions"][0]["name"], "_", text)
 
     def test_a_version_that_is_an_address_is_replaced(self):
         self.assertEqual(self.hostile(lambda i: None, version="tern " + "192.0.2.3")["version"], "unknown")

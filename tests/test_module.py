@@ -80,10 +80,24 @@ class Options(unittest.TestCase):
             "user-unit-and-its-service-spelling",
             "units-sharing-their-first-48-characters",
             "canonical-store-path-without-context",
+            "peer-name-shaped-like-an-endpoint-overlay",
+            "peer-name-shaped-like-an-endpoint-tunnel",
+            "peer-name-with-an-address",
         ):
             with self.subTest(name):
                 self.assertEqual(REPORT["refused"][name]["type"], "assertion")
                 self.assertTrue(REPORT["refused"][name]["messages"])
+
+    def test_an_endpoint_shaped_peer_name_is_refused_with_a_message_naming_the_option(self):
+        for name in (
+            "peer-name-shaped-like-an-endpoint-overlay",
+            "peer-name-shaped-like-an-endpoint-tunnel",
+            "peer-name-with-an-address",
+        ):
+            messages = " ".join(REPORT["refused"][name]["messages"])
+            self.assertIn("services.fleet-status.peerTable", messages, name)
+            self.assertIn("peer name", messages, name)
+        self.assertEqual(REPORT["failedAssertions"], [])  # the placeholder names are fine
 
     def test_the_refusal_messages_name_the_option(self):
         for name in (
