@@ -6,11 +6,19 @@ import asyncio
 import sys
 
 from . import leakcheck, result
-from .collectors import run_tern, run_user_units, run_wireguard
+from .collectors import run_system_units, run_tern, run_user_units, run_wireguard
 from .config import ConfigError, SenderConfig
 from .sender import run_once
 
-ROLES = ("send", "collect-wireguard", "collect-tern", "collect-user-units", "leak-check", "rehearsal-result")
+ROLES = (
+    "send",
+    "collect-wireguard",
+    "collect-tern",
+    "collect-user-units",
+    "collect-system-units",
+    "leak-check",
+    "rehearsal-result",
+)
 
 
 def _say(line: str) -> None:
@@ -31,6 +39,8 @@ def main(argv: list[str]) -> int:
         return run_wireguard(config)
     if role == "collect-tern":
         return run_tern(config)
+    if role == "collect-system-units":
+        return run_system_units(config)
     if role == "collect-user-units":
         return run_user_units(config)
     try:

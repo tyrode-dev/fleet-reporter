@@ -54,10 +54,12 @@ class Machine:
         self.credentials.mkdir()
         self.private, self.public = support.make_key(root)
         (self.credentials / "signing-key").write_bytes(self.private.read_bytes())
-        self.systemctl = root / "systemctl"
-        self.systemctl.write_text(FAKE_SYSTEMCTL.format(python=sys.executable))
-        self.systemctl.chmod(0o755)
-        self.set_systemctl({})
+        # What the unit that reads system unit states hands over: the declared units' entries, and the recorded result
+        # of each collector unit (all `success` unless a test says otherwise). Written at each run, unless a test wrote
+        # the fragment itself.
+        self.system_entries: list[dict[str, Any]] = []
+        self.results: dict[str, str] = {}
+        self.explicit_states = False
         self.tern_hosts = tern_hosts
         self.session_names = session_names
         self.inventory = ["peer-1", "peer-2", "peer-3"]
@@ -72,10 +74,23 @@ class Machine:
         self.runtime = root / "runtime"
 
     # --- inputs ---------------------------------------------------------------------------
-    def set_systemctl(self, units: dict[str, dict[str, Any]], **mode: Any) -> None:
-        (self.root / "systemctl.json").write_text(json.dumps({"units": units, **mode}))
+    def collector_units(self) -> list[str]:
+        return [
+            "fleet-status-wireguard.service",
+            *(f"fleet-status-tern-{h}.service" for h in self.tern_hosts),
+            *(["fleet-status-user-units.service"] if self.user_units else []),
+        ]
+
+    def write_states(self) -> None:
+        results = {unit: self.results.get(unit, "success") for unit in self.collector_units()}
+        self._write_fragment("system-units.json", {"units": self.system_entries, "results": results}, 0)
 
     def fragment(self, name: str, content: bytes | str | dict[str, Any], age_s: float = 0) -> Path:
+        if name == "system-units.json":
+            self.explicit_states = True
+        return self._write_fragment(name, content, age_s)
+
+    def _write_fragment(self, name: str, content: bytes | str | dict[str, Any], age_s: float) -> Path:
         path = self.fragments / name
         data = (
             content
@@ -103,7 +118,6 @@ class Machine:
                 "systemUnits": self.system_units,
                 "userUnits": self.user_units,
                 "credential": "signing-key",
-                "systemctl": str(self.systemctl),
                 "openssl": support.OPENSSL,
                 "curl": support.CURL,
                 "rehearsal": self.rehearsal,
@@ -114,6 +128,8 @@ class Machine:
 
     # --- run ------------------------------------------------------------------------------
     def run(self, stub: support.Stub | None = None, *, credentials: bool = True) -> tuple[int, list[str]]:
+        if not self.explicit_states:
+            self.write_states()
         if stub is not None:
             self.endpoint = stub.url
         lines: list[str] = []
@@ -123,7 +139,7 @@ class Machine:
         else:
             os.environ.pop("CREDENTIALS_DIRECTORY", None)
         try:
-            code = asyncio.run(sender.run_once(self.config(), lines.append, now=lambda: self.now, mono=MONO_NOW))
+            code = asyncio.run(sender.run_once(self.config(), lines.append, now=lambda: self.now))
         finally:
             if old is None:
                 os.environ.pop("CREDENTIALS_DIRECTORY", None)
@@ -142,6 +158,15 @@ def unit_state(entry: dict[str, Any]) -> dict[str, Any]:
         "result": entry["result"],
         "entered": entered,
     }
+
+
+def fake_systemctl(directory: Path, units: dict[str, dict[str, Any]], **mode: Any) -> Path:
+    """A `systemctl` that answers `show` from `systemctl.json` in `directory`; returns its path."""
+    path = directory / "systemctl"
+    path.write_text(FAKE_SYSTEMCTL.format(python=sys.executable))
+    path.chmod(0o755)
+    (directory / "systemctl.json").write_text(json.dumps({"units": units, **mode}))
+    return path
 
 
 def is_executable(path: Path) -> bool:
@@ -177,6 +202,11 @@ def tick_with(
         directory / "tern.json",
         {"binary": tern, "sessionNames": names, "overlay": tc.OVERLAY},
     )
+    fake_systemctl(directory, {})
+    support.write_json(
+        directory / "system-units.json",
+        {"systemctl": str(directory / "systemctl"), "systemUnits": [], "collectors": machine.collector_units()},
+    )
     main = str(support.ROOT / "src" / "main.py")
     results = []
 
@@ -187,6 +217,7 @@ def tick_with(
         ("collect-wireguard", "wg.json", "wireguard"),
         ("collect-tern", "tern.json", "tern-host-a"),
         ("collect-tern", "tern.json", "tern-host-b"),
+        ("collect-system-units", "system-units.json", "system-units"),
     ):
         with open(machine.fragments / f"{section}.json", "wb") as out:
             results.append(

@@ -141,7 +141,7 @@ def sender_cfg():
         host="machine-1", key_id="k", endpoint="https://admin.example.test/x", session_names="names",
         fragment_dir="/nonexistent", inventory_names=frozenset({"peer-1"}), wireguard_interfaces=("wg-a",),
         tern_hosts=("host-a",), system_units=(), user_units=(), credential="signing-key", rehearsal=False, runtime_directory=None,
-        systemctl="x", openssl="x", curl="x",
+        openssl="x", curl="x",
     )  # fmt: skip
 
 

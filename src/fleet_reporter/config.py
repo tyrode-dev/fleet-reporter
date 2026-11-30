@@ -35,7 +35,6 @@ class SenderConfig:
     system_units: tuple[str, ...]
     user_units: tuple[str, ...]
     credential: str
-    systemctl: str
     openssl: str
     curl: str
     #: Rehearsal: nothing is sent, the key is a throwaway one made in `runtime_directory`.
@@ -58,7 +57,6 @@ class SenderConfig:
                 "systemUnits",
                 "userUnits",
                 "credential",
-                "systemctl",
                 "openssl",
                 "curl",
                 "rehearsal",
@@ -81,7 +79,6 @@ class SenderConfig:
             system_units=tuple(d["systemUnits"]),
             user_units=tuple(d["userUnits"]),
             credential=d["credential"],
-            systemctl=d["systemctl"],
             openssl=d["openssl"],
             curl=d["curl"],
             rehearsal=d["rehearsal"],
@@ -164,6 +161,24 @@ class TernConfig:
             session_names=d["sessionNames"],
             overlay=dict(d["overlay"]),
         )
+
+
+@dataclass(frozen=True)
+class SystemUnitsConfig:
+    """The unit that reads system unit states runs only this repository's code and `systemctl show`."""
+
+    systemctl: str
+    system_units: tuple[str, ...]
+    #: The collector units whose recorded `Result` the sender classifies a failed collector from.
+    collectors: tuple[str, ...]
+
+    @classmethod
+    def load(cls, path: str) -> SystemUnitsConfig:
+        d = _load(path, ("systemctl", "systemUnits", "collectors"))
+        for key in ("systemUnits", "collectors"):
+            if not isinstance(d[key], list) or not all(isinstance(u, str) for u in d[key]):
+                raise ConfigError(key)
+        return cls(d["systemctl"], tuple(d["systemUnits"]), tuple(d["collectors"]))
 
 
 @dataclass(frozen=True)

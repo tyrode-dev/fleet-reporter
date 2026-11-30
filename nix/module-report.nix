@@ -203,6 +203,19 @@ in
   rehearsal = {
     bare = rehearsalView rehearsing;
     configured = rehearsalView rehearsingConfigured;
+    # A machine that runs the resolver and the name-service cache is the machine rehearsal is meant for.
+    withResolver = rehearsalView (
+      eval (
+        [ self.nixosModules.default ]
+        ++ with' { rehearsal = true; }
+        ++ [
+          {
+            services.resolved.enable = true;
+            services.nscd.enable = true;
+          }
+        ]
+      )
+    );
     noUserUnits = rehearsalView (
       eval (
         [ self.nixosModules.default ]
@@ -250,14 +263,6 @@ in
     (bad "carrier-with-another-runtime-directory" {
       ternHosts.host-b.environment = lib.mkForce { XDG_RUNTIME_DIR = "/srv/example"; };
     })
-    (lib.nameValuePair "rehearsal-with-resolved" (
-      refusal (
-        (with' { rehearsal = true; })
-        ++ [
-          { services.resolved.enable = true; }
-        ]
-      )
-    ))
     (bad "rehearsal-without-host" {
       rehearsal = true;
       host = lib.mkForce null;

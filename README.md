@@ -83,16 +83,17 @@ The interval is fixed: 60 seconds (`OnBootSec=1min`, `OnUnitActiveSec=60s`, `Acc
 
 ### What the module adds
 
-Five services (six in rehearsal: the leak check), one timer, a group `fleet-status` and a tmpfiles rule `d /run/fleet-status 0750 root fleet-status -`. It restarts nothing that exists: the units are only started by the timer, `restartIfChanged` is off on all of them, and a check evaluates a system with and without the module and compares every unit file. The one existing unit whose definition changes is `systemd-tmpfiles-resetup.service`, which NixOS re-runs by itself whenever the set of tmpfiles rules changes, so that the new directory exists; a reviewed preview of the machine's configuration shows that line.
+Five kinds of service (six in rehearsal: the leak check; the Tern collector is one unit per host), one timer, a group `fleet-status` and a tmpfiles rule `d /run/fleet-status 0750 root fleet-status -`. It restarts nothing that exists: the units are only started by the timer, `restartIfChanged` is off on all of them, and a check evaluates a system with and without the module and compares every unit file. The one existing unit whose definition changes is `systemd-tmpfiles-resetup.service`, which NixOS re-runs by itself whenever the set of tmpfiles rules changes, so that the new directory exists; a reviewed preview of the machine's configuration shows that line.
 
 | Unit | Runs as | May | May not |
 |---|---|---|---|
 | `fleet-status-wireguard` | dynamic user, ambient `CAP_NET_ADMIN` only | ask the kernel for WireGuard state over netlink | open an IP socket (`IPAddressDeny=any`, `AF_NETLINK AF_UNIX`); take any input |
 | `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network; hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets) |
 | `fleet-status-user-units` (when `userUnits` is set) | the carrier account | run this repository's code and `systemctl --user show`, through the one socket `/run/user/<uid>/systemd/private`, which it can use to talk to **that account's user manager** (and so, in principle, to start units there: it runs no workspace program and nothing else of the program's, and has no network) | use the network; see any other file of the runtime directory or any home directory |
-| `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments and `systemctl show`; sign with the credential; post over HTTPS | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key |
+| `fleet-status-system-units` | dynamic user, no capability, after the collectors | run this repository's code and `systemctl show` (over the system bus) for the declared `systemUnits` and for the recorded `Result` of each collector unit; hand both over in its fragment | use the network; write anywhere |
+| `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments; sign with the credential; post over HTTPS; resolve the endpoint's name | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key; **talk to the service manager or anything on the system bus** (its socket is masked) |
 | `fleet-status.timer` | | start the sender every 60 s | |
-| `fleet-status-leak-check` (rehearsal only) | the sender's dynamic user, ambient `CAP_NET_ADMIN` only, started by the sender when it ends | read the tunnel's state and the snapshot in the sender's runtime directory; write that directory | use the network; write elsewhere; read a file only root can read; see the secrets, user runtime and fragment directories. It can still change the tunnel: the kernel asks for the same capability to read it (as for the tunnel collector) |
+| `fleet-status-leak-check` (rehearsal only) | the sender's dynamic user, ambient `CAP_NET_ADMIN` only, started by the sender when it ends | read the tunnel's state and the snapshot in the sender's runtime directory; write that directory | use the network; write elsewhere; read a file only root can read; see the secrets, user runtime and fragment directories. It can still change the tunnel's settings: reading and writing a WireGuard device are both administrative operations of the kernel, so the capability that lets it read the tunnel lets it set it (the tunnel collector has the same power); it cannot be avoided with this capability, and the unit exists only in rehearsal |
 
 All the services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute` and `SystemCallFilter=@system-service`. Beside each setting, `nix/module.nix` says what evidence it rests on:
 
@@ -107,7 +108,7 @@ All the services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`
 
 A collector never writes a file: systemd opens `/run/fleet-status/<section>.json` as the collector's standard output before dropping privileges. The sender treats each fragment as untrusted input: it opens it relative to the directory without following links and without blocking, refuses anything that is not a regular file, reads at most 16 KiB, takes the section from the file name, and validates the content against its part of the schema; peer names must be in the table (or `unknown`). A fragment older than 150 s makes its section `stale`.
 
-The fragments are `wireguard.json`, `tern-<id>.json` and, when `userUnits` is set, `user-units.json` (written by `fleet-status-user-units`; a Tern fragment may not carry `units`).
+The fragments are `wireguard.json`, `tern-<id>.json`, `system-units.json` (written by `fleet-status-system-units`: `{"units": [...], "results": {<collector unit>: <result word>}}`) and, when `userUnits` is set, `user-units.json` (written by `fleet-status-user-units`; a Tern fragment may not carry `units`). **The fragments are internal to this repository**, between the collectors and the sender: the published snapshot format, its fixtures, the vectors and the tags are unchanged. The sender does not talk to the service manager: the recorded `Result` of each collector comes in `system-units.json`, and a collector that timed out or failed is classified from it (`timeout`, or `exit-failure`). When the `system-units` unit itself fails (the manager does not answer, or the unit is killed), the published format's rule for a failed section applies: the `services` section is in error, carries no units, and has one entry in `errors` with stage `collect` and the reason (`timeout`, `exit-failure` or `unavailable`; `no-output` or `invalid` when its fragment is missing or malformed); the collectors' own fragments are then read without a recorded result.
 
 Every unsuccessful part of a run ends as one journal line and nothing more: `evt=fleet.collector.terminal stage=<stage> reason=<reason> section=<section|sender>`, with the stage and reason from a closed list, and for a failed section the same pair is its entry in `errors`.
 
@@ -234,14 +235,13 @@ The module has two states. Both run the same units, with the same accounts, sand
     ternHosts.host-a = { user = "example-tern"; binary = "/path/to/tern"; };
     # endpoint, keyId and signingKeyFile may stay unset in rehearsal
   };
-  services.resolved.enable = false; # rehearsal refuses a machine that runs systemd-resolved (see below)
 }
 ```
 
 | | Normal operation (`rehearsal = false`, the default) | Rehearsal (`rehearsal = true`) |
 |---|---|---|
 | Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId` and `signingKeyFile` may be unset) |
-| Sender's network | IPv4, IPv6 and the system bus; link-local, multicast and `denyAddresses` refused | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, and the name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
+| Sender's network | IPv4 and IPv6, the name-service daemon's and the resolver's sockets (to resolve the endpoint), the journal; link-local, multicast and `denyAddresses` refused; the system bus masked | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, and the bus, name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
 | Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged, no core dump (`LimitCORE=0`). A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
 | Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only in the sender's runtime directory (`/run/private/fleet-status-rehearsal/snapshot.json`, reached as `/run/fleet-status-rehearsal/`; mode 0600, replaced at each run) until the leak check has read it and removed it |
 | Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below; nothing on standard error |
@@ -321,12 +321,21 @@ It reads what the machine knows must never appear: the tunnel's peer keys and it
 
 A PASS says: none of the items listed, in the forms marked yes, is in those fields of this snapshot. It says nothing more.
 
-### What the sender can still reach in rehearsal
+### What the sender can reach, in rehearsal and in normal operation
 
-Nothing on a network: no address family but the local socket, no address. A name lookup from the sandbox would make the system's name-service daemon (or the resolver) send a DNS query for it, so those sockets are masked (`/run/nscd`, `/run/systemd/resolve`, `/var/lib/sss`; a path that does not exist is ignored); the virtual-machine test shows a lookup from inside the unit's own sandbox produces no query, and that the same lookup without the masks does. What stays reachable, because the sender needs it:
+The sender only assembles fragments, validates, signs and (in normal operation) posts. It does not read a unit state, so it never needs the service manager nor the system bus: the bus socket is masked for it in **both** modes (`/run/dbus`, `/run/systemd/private`, ignored when absent).
 
-- the **journal** (it writes its one line);
-- the **system bus**, for `systemctl show` of the collectors and of the declared system units. Through the bus the sender could ask any service that answers there. A running `systemd-resolved` would answer name lookups, which would send a DNS query: rehearsal therefore refuses, at evaluation, a machine with `services.resolved.enable = true`. Other services on the bus are not enumerated: the sender runs no code but this repository's, and it never calls the bus except to read unit states.
+In **normal operation** the sender keeps exactly what it needs to post: IPv4 and IPv6 sockets (link-local, multicast and `denyAddresses` refused), and the name-service and resolver sockets, because it resolves the endpoint's host name; `AF_UNIX` is therefore allowed, and the journal's socket is inherited.
+
+In **rehearsal** nothing on a network is reachable: no address family but the local sockets, and no address. A name lookup from the sandbox would make the name-service cache or the resolver send a DNS query, so those sockets are masked too (`/run/nscd`, `/run/systemd/resolve`, `/var/lib/sss`; a path that does not exist is ignored). What stays reachable is the journal (the sender writes its one line there) and the sender's own runtime directory.
+
+The virtual-machine test runs on a machine that has the resolver (`systemd-resolved`) and the name-service cache enabled, and shows from inside the sender's own sandbox that none of three routes produces a DNS query, each with its control (outside the sandbox, or with that one mask lifted):
+
+- a lookup through the name-service socket;
+- a lookup through the resolver's own socket (the process's name-service switch reaching `systemd-resolved` directly);
+- a call to the resolver over the system bus (`org.freedesktop.resolve1`).
+
+What rehearsal does **not** prevent: the leak check, which runs only in rehearsal, can change the tunnel's settings (it needs the capability that reads the tunnel, and that capability also writes it); and a service that listens on a filesystem socket outside the masked paths is not enumerated: the sender runs only this repository's code and never opens a socket of its own, but nothing here proves that no such socket would answer a DNS query for it.
 
 ### From rehearsal to normal operation
 

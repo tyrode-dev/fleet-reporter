@@ -17,7 +17,7 @@ from typing import Any
 
 from . import units
 from .children import ChildResult, run_child
-from .config import TernConfig, UserUnitsConfig, WireguardConfig
+from .config import SystemUnitsConfig, TernConfig, UserUnitsConfig, WireguardConfig
 from .format import LIMITS
 from .labels import looks_like_endpoint, over_budget, safe_label, version_word, window_word
 
@@ -32,7 +32,7 @@ CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]+)")
 
 
 class Unavailable(Exception):
-    """The daemon or interface did not answer. `reason` is `unavailable` or `timeout`."""
+    """The daemon or interface did not answer. `reason` is `unavailable`, `timeout` or `exit-failure`."""
 
     def __init__(self, reason: str = "unavailable") -> None:
         super().__init__(reason)
@@ -161,6 +161,22 @@ async def tern(cfg: TernConfig) -> dict[str, Any]:
     return host
 
 
+async def system_units(cfg: SystemUnitsConfig) -> dict[str, Any]:
+    """The declared system units' states, and the recorded `Result` of each collector unit.
+
+    The sender does not talk to the service manager: this unit does, and hands over what it read. A manager that
+    does not answer is the whole section's failure (`timeout`, `exit-failure` or `unavailable`), as the format has it.
+    """
+    try:
+        props = await units.show(cfg.systemctl, [*cfg.collectors, *cfg.system_units], user=False)
+    except units.ShowError as exc:
+        raise Unavailable(exc.reason) from None
+    return {
+        "units": [units.entry(n, props[n], "system") for n in cfg.system_units],
+        "results": {n: units.word(props[n].get("Result")) for n in cfg.collectors},
+    }
+
+
 async def user_units(cfg: UserUnitsConfig) -> dict[str, Any]:
     """The declared user units' states. Unreadable: listed with every state unknown, never left out."""
     try:
@@ -204,3 +220,7 @@ def run_tern(config_path: str) -> int:
 
 def run_user_units(config_path: str) -> int:
     return _emit(lambda: user_units(UserUnitsConfig.load(config_path)))
+
+
+def run_system_units(config_path: str) -> int:
+    return _emit(lambda: system_units(SystemUnitsConfig.load(config_path)))

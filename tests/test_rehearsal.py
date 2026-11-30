@@ -274,7 +274,7 @@ class Judge(unittest.TestCase):
 
 async def _run(m: harness.Machine):
     lines: list[str] = []
-    code = await sender.run_once(m.config(), lines.append, now=lambda: m.now, mono=harness.MONO_NOW)
+    code = await sender.run_once(m.config(), lines.append, now=lambda: m.now)
     return code, lines
 
 

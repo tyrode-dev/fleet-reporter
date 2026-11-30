@@ -120,7 +120,7 @@ class SystemCallFilter(unittest.TestCase):
             logs = sorted(d.glob("strace-*.log"))
             self.assertEqual(
                 [p.name for p in logs],
-                sorted(f"strace-{n}.log" for n in ("wireguard", "tern-host-a", "tern-host-b", "send")),
+                sorted(f"strace-{n}.log" for n in ("wireguard", "tern-host-a", "tern-host-b", "system-units", "send")),
             )
             for log in logs:
                 self.assertGreater(len(self.traced(log)), 20, log.name)

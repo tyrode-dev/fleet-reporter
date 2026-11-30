@@ -116,11 +116,12 @@ class Options(unittest.TestCase):
 
 
 class Units(unittest.TestCase):
-    def test_five_units_and_a_timer(self):
+    def test_six_units_and_a_timer(self):
         self.assertEqual(
             sorted(UNITS),
             [
                 "fleet-status-send",
+                "fleet-status-system-units",
                 "fleet-status-tern-host-a",
                 "fleet-status-tern-host-b",
                 "fleet-status-user-units",
@@ -154,7 +155,7 @@ class Units(unittest.TestCase):
                 self.assertEqual(as_list(sc["SystemCallFilter"]), ["@system-service"])
                 self.assertRegex(
                     sc["ExecStart"],
-                    r"^/nix/store/[^ ]+/bin/python3 -B -s -E /nix/store/[^ ]+/main\.py (send|collect-wireguard|collect-tern|collect-user-units) /nix/store/[^ ]+\.json$",
+                    r"^/nix/store/[^ ]+/bin/python3 -B -s -E /nix/store/[^ ]+/main\.py (send|collect-wireguard|collect-tern|collect-user-units|collect-system-units) /nix/store/[^ ]+\.json$",
                 )
                 self.assertFalse(unit["restartIfChanged"])
                 self.assertFalse(unit["stopIfChanged"])
@@ -179,10 +180,17 @@ class Units(unittest.TestCase):
         # A missing key file still starts the unit, so the sender can classify it; the key's directory is hidden.
         self.assertEqual(sc["SetCredential"], "signing-key:")
         # The key's directory, the top of its tree and the conventional secrets directory, each once, each ignored when absent.
-        self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/keys", "-/run/secrets"])
-        self.assertEqual(REPORT["masks"]["placeholder"], ["-/run/keys", "-/run/secrets"])
-        self.assertEqual(REPORT["masks"]["secretsKey"], ["-/run/secrets/fleet-status", "-/run/secrets"])
-        for other in ("fleet-status-wireguard", "fleet-status-tern-host-a", "fleet-status-tern-host-b"):
+        # The sender reads no unit state, so the system bus's socket is masked as well (in both modes).
+        buses = ["-/run/dbus", "-/run/systemd/private"]
+        self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/keys", "-/run/secrets", *buses])
+        self.assertEqual(REPORT["masks"]["placeholder"], ["-/run/keys", "-/run/secrets", *buses])
+        self.assertEqual(REPORT["masks"]["secretsKey"], ["-/run/secrets/fleet-status", "-/run/secrets", *buses])
+        for other in (
+            "fleet-status-wireguard",
+            "fleet-status-system-units",
+            "fleet-status-tern-host-a",
+            "fleet-status-tern-host-b",
+        ):
             self.assertNotIn("SetCredential", UNITS[other]["serviceConfig"])
             self.assertNotIn("InaccessiblePaths", UNITS[other]["serviceConfig"])
         self.assertEqual(sc["SupplementaryGroups"], ["fleet-status"])
@@ -197,6 +205,8 @@ class Units(unittest.TestCase):
             "fleet-status-wireguard.service",
             "fleet-status-tern-host-a.service",
             "fleet-status-tern-host-b.service",
+            "fleet-status-user-units.service",
+            "fleet-status-system-units.service",
         }
         self.assertTrue(collectors <= set(unit["wants"]))
         self.assertTrue(collectors <= set(unit["after"]))
@@ -281,6 +291,7 @@ class Footprint(unittest.TestCase):
             d["newUnits"],
             [
                 "fleet-status-send.service",
+                "fleet-status-system-units.service",
                 "fleet-status-tern-host-a.service",
                 "fleet-status-tern-host-b.service",
                 "fleet-status-user-units.service",
@@ -388,15 +399,19 @@ class Rehearsal(unittest.TestCase):
             masks = as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
             for path in ("-/run/nscd", "-/run/systemd/resolve", "-/var/lib/sss"):
                 self.assertIn(path, masks)
-        # what the sender needs of the system stays: the bus (for systemctl show) and the journal
-        for path in ("-/run/dbus", "-/run/systemd/journal", "-/run/systemd"):
-            for view in (self.BARE, self.CONFIGURED):
-                self.assertNotIn(
-                    path, as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
-                )
-        self.assertIn(
-            "services.fleet-status.rehearsal", " ".join(REPORT["refused"]["rehearsal-with-resolved"]["messages"])
-        )
+        # the bus is masked in both modes (the sender reads no unit state); the journal's socket stays
+        for view in (self.BARE, self.CONFIGURED):
+            masks = as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
+            self.assertIn("-/run/dbus", masks)
+            for path in ("-/run/systemd/journal", "-/run/systemd"):
+                self.assertNotIn(path, masks)
+
+    def test_a_machine_that_runs_the_resolver_and_the_name_service_cache_is_accepted(self):
+        view = REPORT["rehearsal"]["withResolver"]
+        self.assertEqual(view["failedAssertions"], [])
+        masks = as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
+        for path in ("-/run/nscd", "-/run/systemd/resolve", "-/run/dbus"):
+            self.assertIn(path, masks)
 
     def test_the_sender_and_the_leak_check_share_one_dynamic_user_and_the_sender_keeps_no_core(self):
         send = self.BARE["units"]["fleet-status-send"]["serviceConfig"]
@@ -516,10 +531,48 @@ class UserUnits(unittest.TestCase):
         self.assertIn("fleet-status-user-units.service", send["wants"])
         self.assertIn("fleet-status-user-units.service", send["after"])
         self.assertNotIn("userUnitCarrier", exec_config("fleet-status-send"))
+        self.assertNotIn("systemctl", exec_config("fleet-status-send"))  # the sender never talks to the manager
 
     def test_there_is_no_such_unit_without_user_units(self):
         self.assertNotIn("fleet-status-user-units", REPORT["rehearsal"]["noUserUnits"]["units"])
         self.assertEqual(REPORT["rehearsal"]["noUserUnits"]["failedAssertions"], [])
+
+
+class SystemUnits(unittest.TestCase):
+    """The system units' states and the collectors' results are read by a small unit of their own."""
+
+    UNIT = UNITS["fleet-status-system-units"]
+    SC = UNIT["serviceConfig"]
+
+    def test_it_reads_with_no_network_and_no_capability_and_hands_over_a_fragment(self):
+        self.assertIs(self.SC["DynamicUser"], True)
+        self.assertEqual(self.SC["IPAddressDeny"], "any")
+        self.assertEqual(as_list(self.SC["RestrictAddressFamilies"]), ["AF_UNIX"])
+        self.assertIn(self.SC["CapabilityBoundingSet"], ("", [""], []))
+        self.assertIs(self.SC["ProtectHome"], True)
+        self.assertEqual(self.SC["StandardOutput"], "truncate:/run/fleet-status/system-units.json")
+        for key in ("LoadCredential", "SetCredential", "AmbientCapabilities", "SupplementaryGroups"):
+            self.assertNotIn(key, self.SC)
+
+    def test_it_runs_after_the_collectors_whose_results_it_records(self):
+        cfg = exec_config("fleet-status-system-units")
+        self.assertEqual(sorted(cfg), ["collectors", "systemUnits", "systemctl"])
+        self.assertEqual(cfg["systemUnits"], ["example-daemon.service", "example-web.service"])
+        self.assertEqual(
+            sorted(cfg["collectors"]),
+            [
+                "fleet-status-tern-host-a.service",
+                "fleet-status-tern-host-b.service",
+                "fleet-status-user-units.service",
+                "fleet-status-wireguard.service",
+            ],
+        )
+        self.assertEqual(sorted(self.UNIT["after"]), sorted(["systemd-tmpfiles-setup.service", *cfg["collectors"]]))
+
+    def test_the_sender_waits_for_it(self):
+        send = UNITS["fleet-status-send"]
+        self.assertIn("fleet-status-system-units.service", send["wants"])
+        self.assertIn("fleet-status-system-units.service", send["after"])
 
 
 if __name__ == "__main__":

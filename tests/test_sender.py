@@ -41,8 +41,7 @@ def load_machine(m: harness.Machine, doc: dict) -> None:
         names |= {c["peer"]["name"] for c in h["clients"] if c["peer"] and c["peer"]["source"] == "inventory"}
     m.inventory = sorted(names - {"unknown"})
     m.wireguard_interfaces = [i["name"] for i in doc["wireguard"]["interfaces"]]
-    states = {f"{u['id']}.service": harness.unit_state(u) for u in doc["services"]["units"] if u["scope"] == "system"}
-    m.set_systemctl(states)
+    m.system_entries = [u for u in doc["services"]["units"] if u["scope"] == "system"]
     m.fragment("wireguard.json", {"interfaces": doc["wireguard"]["interfaces"]})
     if user_units:
         m.fragment("user-units.json", {"units": user_units})
@@ -147,7 +146,7 @@ class AssemblyAgainstFixtures(unittest.TestCase):
     def fixture_partial_all_sections_error(self, mode):
         def tweak(m):
             m.tern_hosts = ("host-a", "host-b")
-            m.set_systemctl({}, fail=1)
+            m.fragment("system-units.json", {"error": "exit-failure"})
             m.fragment("wireguard.json", {"error": "timeout"})
             m.fragment("tern-host-a.json", b" " * (MAX_FRAGMENT_BYTES + 1))
             m.fragment("tern-host-b.json", b"")
@@ -381,11 +380,10 @@ class Hostile(unittest.TestCase):
                 self.expect_user_units_failure("handoff", "invalid")
 
     def test_a_failed_user_units_unit_is_a_classified_event_and_the_units_are_unknown(self):
-        base = json.loads((self.m.root / "systemctl.json").read_text())["units"]
-        self.m.set_systemctl({**base, "fleet-status-user-units.service": {"result": "timeout"}})
+        self.m.results = {"fleet-status-user-units.service": "timeout"}
         self.expect_user_units_failure("collect", "timeout")
         self.stub.requests.clear()
-        self.m.set_systemctl(base)
+        self.m.results = {}
         self.m.fragment("user-units.json", {"error": "unavailable"})
         self.expect_user_units_failure("collect", "unavailable")
 
@@ -526,6 +524,7 @@ class Hostile(unittest.TestCase):
         self.expect("tern.host-b", "collect", "no-output")
 
     def test_a_missing_directory_fails_every_section_with_one_event_each(self):
+        self.m.explicit_states = True  # nothing is written: there is no directory
         self.m.fragments.rename(self.root / "elsewhere")
         code, lines = self.m.run(self.stub)
         self.assertEqual(code, 0)
@@ -536,7 +535,7 @@ class Hostile(unittest.TestCase):
                     ("collect", "no-output", "wireguard"),
                     ("collect", "no-output", "tern.host-a"),
                     ("collect", "no-output", "tern.host-b"),
-                    ("collect", "no-output", "user-units"),  # an event only: no error entry in the snapshot
+                    ("collect", "no-output", "services"),
                 ]
             ),
         )
@@ -551,32 +550,51 @@ class Hostile(unittest.TestCase):
         ):
             with self.subTest(result):
                 self.stub.requests.clear()
-                states = {
-                    f"{u['id']}.service": harness.unit_state(u)
-                    for u in self.doc["services"]["units"]
-                    if u["scope"] == "system"
-                }
-                states["fleet-status-tern-host-a.service"] = {
-                    "load": "loaded",
-                    "active": "failed",
-                    "sub": "failed",
-                    "result": result,
-                }
-                self.m.set_systemctl(states)
+                self.m.results = {"fleet-status-tern-host-a.service": result}
                 body = self.expect("tern.host-a", "collect", reason)
                 self.assertEqual([h["id"] for h in body["tern"]["hosts"]], ["host-b"])
 
-    def test_a_hung_systemctl_is_a_services_timeout(self):
-        from fleet_reporter import units
+    def test_a_system_units_collector_that_failed_is_a_services_failure_of_the_reason_it_wrote(self):
+        for reason in ("timeout", "exit-failure", "unavailable"):
+            with self.subTest(reason):
+                self.stub.requests.clear()
+                self.m.fragment("system-units.json", {"error": reason})
+                body = self.expect("services", "collect", reason)
+                self.assertEqual(body["services"], {"status": "error", "units": []})
 
-        old = units.SHOW_TIMEOUT_S
-        units.SHOW_TIMEOUT_S = 0.5
-        try:
-            self.m.set_systemctl({}, hang=True)
-            body = self.expect("services", "collect", "timeout")
-        finally:
-            units.SHOW_TIMEOUT_S = old
-        self.assertEqual(body["services"], {"status": "error", "units": []})
+    def test_the_system_units_fragment_is_checked_like_any_other(self):
+        entry = self.doc["services"]["units"][0]
+        for name, bad in {
+            "wrong units": {"units": [], "results": {}},
+            "missing result": {"units": self.m.system_entries, "results": {}},
+            "extra result": {
+                "units": self.m.system_entries,
+                "results": {**{u: "success" for u in self.m.collector_units()}, "other.service": "success"},
+            },
+            "free text result": {
+                "units": self.m.system_entries,
+                "results": {u: "Free Text!" for u in self.m.collector_units()},
+            },
+            "a user unit": {
+                "units": [{**entry, "scope": "user"}, *self.m.system_entries[1:]],
+                "results": {u: "success" for u in self.m.collector_units()},
+            },
+            "another key": {"units": self.m.system_entries, "results": {}, "extra": 1},
+        }.items():
+            with self.subTest(name):
+                self.stub.requests.clear()
+                self.m.fragment("system-units.json", bad)
+                self.expect("services", "handoff", "invalid")
+
+    def test_a_stale_system_units_fragment_makes_services_stale(self):
+        self.m.fragment(
+            "system-units.json",
+            {"units": self.m.system_entries, "results": {u: "success" for u in self.m.collector_units()}},
+            age_s=200,
+        )
+        code, lines = self.m.run(self.stub)
+        self.assertEqual((code, lines), (0, []))
+        self.assertEqual(posted(self.stub)["services"]["status"], "stale")
 
     def test_a_collector_error_marker_is_taken_from_the_fragment(self):
         self.m.fragment("wireguard.json", {"error": "timeout"})

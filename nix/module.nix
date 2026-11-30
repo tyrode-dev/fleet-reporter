@@ -101,7 +101,6 @@ let
     systemUnits = cfg.systemUnits;
     userUnits = cfg.userUnits;
     credential = "signing-key";
-    inherit systemctl;
     openssl = "${pkgs.openssl.bin}/bin/openssl";
     curl = "${pkgs.curl.bin}/bin/curl";
     rehearsal = rehearsing;
@@ -157,6 +156,30 @@ let
       inherit (cfg) sessionNames;
       overlay = cfg.peerTable.overlay;
     };
+
+  # The unit that reads the system units' states and the recorded result of each collector unit: the sender does not
+  # talk to the service manager (nor to anything on the system bus), this unit does, and hands over what it read.
+  systemUnitsConfig = config' "system-units" {
+    inherit systemctl;
+    systemUnits = cfg.systemUnits;
+    collectors = collectorUnits;
+  };
+  systemUnitsService = hardeningFor // {
+    description = "Fleet status: read the states of the system units and the collectors' results";
+    # After the collectors, so that their recorded results are the ones of this run.
+    after = [ "systemd-tmpfiles-setup.service" ] ++ collectorUnits;
+    serviceConfig =
+      common
+      // collectorOutput "system-units"
+      // {
+        ExecStart = "${python} -B -s -E ${main} collect-system-units ${systemUnitsConfig}";
+        # [spike] a dynamic user with no capability read unit states over the system bus.
+        DynamicUser = true;
+        IPAddressDeny = "any";
+        RestrictAddressFamilies = [ "AF_UNIX" ]; # the system bus
+        ProtectHome = true;
+      };
+  };
 
   # The unit that reads the user units: this repository's own code and `systemctl --user show`, nothing else.
   userUnitsConfig = config' "user-units" {
@@ -286,7 +309,7 @@ let
     RestrictAddressFamilies = [
       "AF_INET"
       "AF_INET6"
-      "AF_UNIX" # the system bus, for systemctl show
+      "AF_UNIX" # the name-service daemon's socket (the bus socket is masked)
     ];
     # [spec] the sender cannot reach link-local addresses nor the overlay networks; [owner] ranges are the machine's.
     IPAddressDeny = [
@@ -295,6 +318,12 @@ let
     ]
     ++ cfg.denyAddresses;
   };
+  # The sender reads no unit state: it never needs the system bus, so its socket is masked in both modes (a path that
+  # does not exist is ignored).
+  busPaths = [
+    "/run/dbus"
+    "/run/systemd/private"
+  ];
   nameServicePaths = [
     "/run/nscd"
     "/run/systemd/resolve"
@@ -302,15 +331,15 @@ let
   ];
   rehearsalUser = "fleet-status-rehearsal";
 
-  # [test] In rehearsal sending is impossible, not skipped: no address family but the local socket of the system bus,
+  # [test] In rehearsal sending is impossible, not skipped: no address family but the local sockets,
   # and no address at all.
   senderNoNetwork = {
     RestrictAddressFamilies = [ "AF_UNIX" ];
     IPAddressDeny = "any";
     # A name lookup from the sandbox would make the system's name-service daemon (or the resolver) send a DNS query,
     # which can carry data out. The sender never resolves a name; the sockets of those services are masked (a path
-    # that does not exist is ignored). What stays reachable: the journal and the system bus (README).
-    InaccessiblePaths = map (p: "-${p}") (maskedPaths ++ nameServicePaths);
+    # that does not exist is ignored). What stays reachable: the journal (README).
+    InaccessiblePaths = map (p: "-${p}") (maskedPaths ++ busPaths ++ nameServicePaths);
     # The sender and the leak check share one dynamic user, so that the snapshot can stay mode 0600.
     User = rehearsalUser;
     StandardError = "null"; # nothing but the one line, which the program itself writes, reaches the journal
@@ -330,8 +359,9 @@ let
       "systemd-tmpfiles-setup.service"
     ]
     ++ lib.optional (!rehearsing) "network-online.target"
-    ++ collectorUnits;
-    wants = lib.optional (!rehearsing) "network-online.target" ++ collectorUnits;
+    ++ collectorUnits
+    ++ [ systemUnitsUnit ];
+    wants = lib.optional (!rehearsing) "network-online.target" ++ collectorUnits ++ [ systemUnitsUnit ];
     # The leak check runs after a sender that finished; a sender that failed leaves no snapshot to search, and the
     # result command says so.
     onSuccess = lib.optional rehearsing leakService;
@@ -339,14 +369,15 @@ let
       common
       // {
         ExecStart = "${python} -B -s -E ${main} send ${senderConfig}";
-        # [spike] a dynamic user with no capability could reach an HTTPS endpoint and read unit states.
+        # [spike] a dynamic user with no capability could reach an HTTPS endpoint (it read unit states then; the system-units
+        # unit does that now, and the bus socket is masked here).
         DynamicUser = true;
         SupplementaryGroups = [ group ]; # [spike] only with the directory's group can the fragments be read
         # [spec] The directory that holds the key, the top of the tree it sits in, and the conventional secrets
         # directory are not visible to the sender; only the credential the manager hands over is. The leading `-`
         # ignores a path that does not exist, so an absent directory cannot fail namespace setup before the program
         # reports a missing key. [owner] Confirmed by the owner's run (README, "Rehearsal on the real machine").
-        InaccessiblePaths = map (p: "-${p}") maskedPaths;
+        InaccessiblePaths = map (p: "-${p}") (maskedPaths ++ busPaths);
         ProtectHome = true; # [spec]
         # [test] A crash of the sender or of a tool it runs must not leave the throwaway key in a core dump.
         LimitCORE = 0;
@@ -387,6 +418,7 @@ let
     };
   };
 
+  systemUnitsUnit = "fleet-status-system-units.service";
   collectorUnits = [
     "fleet-status-wireguard.service"
   ]
@@ -685,10 +717,6 @@ in
           message = "services.fleet-status.ternHosts: a host with readsUserUnits needs environment.XDG_RUNTIME_DIR set to its account's runtime directory (/run/user/<uid>): the unit that reads the user units binds that account's `systemd/private` socket and nothing else of it.";
         }
         {
-          assertion = !(rehearsing && (config.services.resolved.enable or false));
-          message = "services.fleet-status.rehearsal: the sender keeps the system bus, and through it a running systemd-resolved would answer name lookups (a DNS query can carry data out); set services.resolved.enable = false for the rehearsal.";
-        }
-        {
           assertion = lib.all (
             h:
             builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,31}" h.user != null
@@ -711,6 +739,9 @@ in
     systemd.services = {
       fleet-status-wireguard = wireguardService;
       fleet-status-send = sendService;
+    }
+    // {
+      fleet-status-system-units = systemUnitsService;
     }
     // lib.optionalAttrs rehearsing { fleet-status-leak-check = leakCheckService; }
     // lib.optionalAttrs (carrierId != null) { fleet-status-user-units = userUnitsService; }

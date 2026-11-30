@@ -107,7 +107,13 @@ let
       ];
       # A resolver to watch, and the name-service daemon that a lookup from a sandbox would ask.
       networking.nameservers = [ loopback ];
-      services.resolved.enable = false;
+      # The machine rehearsal is meant for runs the resolver and the name-service cache: both are on here, and the
+      # resolver asks the logging resolver above.
+      services.resolved.enable = true;
+      services.resolved.settings.Resolve = {
+        DNSSEC = "false";
+        FallbackDNS = "";
+      };
       services.nscd.enable = true;
       systemd.services.dns-probe = {
         wantedBy = [ "multi-user.target" ];
@@ -223,9 +229,18 @@ pkgs.testers.runNixOSTest {
                     found.append(line)
         return found
 
-    def inside(node, unit, command, drop=()):
-        """Run `command` inside the sandbox of `unit` (all of its properties, minus the ones named in `drop`)."""
-        flags = " ".join("-p " + shlex.quote(p) for p in properties(node, unit) if p.split("=", 1)[0] not in drop)
+    def unmasked(line, paths):
+        """An `InaccessiblePaths=` line without the named paths (the rest of the unit's masks stay)."""
+        if not line.startswith("InaccessiblePaths="):
+            return line
+        kept = [token for token in line.split("=", 1)[1].split() if token.lstrip("-") not in paths]
+        return "InaccessiblePaths=" + " ".join(kept)
+
+    def inside(node, unit, command, drop=(), unmask=()):
+        """Run `command` inside the sandbox of `unit` (all of its properties, minus the ones named in `drop`, and
+        minus the masks named in `unmask`)."""
+        lines = [unmasked(p, unmask) for p in properties(node, unit) if p.split("=", 1)[0] not in drop]
+        flags = " ".join("-p " + shlex.quote(p) for p in lines)
         return node.execute(f"systemd-run --wait --pipe --quiet --collect {flags} {command} 2>&1")
 
     def connect(port):
@@ -332,23 +347,42 @@ pkgs.testers.runNixOSTest {
 
     # 4b. A name lookup from the sender's sandbox produces no query (the name-service daemon's socket is masked);
     #     the control, without the masks, makes the daemon ask the resolver.
-    with step("4b name lookup"):
+    with step("4b name resolution through the cache, the resolver and the bus"):
         asked = lambda name: int(machine.execute(f"journalctl -b --no-pager -o cat -u dns-probe | grep -c 'query {name}'")[1].strip() or 0)
-        one = "/run/current-system/sw/bin/getent hosts exfil-probe-one.example.test"
-        # the control that the setup works at all: a lookup by root reaches the resolver that logs it
-        machine.execute("/run/current-system/sw/bin/getent hosts exfil-probe-root.example.test")
+        host = "/run/current-system/sw/bin/getent hosts "
+        bus = "${pkgs.systemd}/bin/busctl call org.freedesktop.resolve1 /org/freedesktop/resolve1 org.freedesktop.resolve1.Manager ResolveHostname isit 0 {name} 0 0"
+        # the controls that each channel works at all: root, outside any sandbox
+        machine.execute(host + "exfil-root-lookup.example.test")
+        machine.execute(bus.format(name="exfil-root-bus.example.test"))
         machine.sleep(3)
-        assert asked("exfil-probe-root.example.test") > 0, "the resolver is not reached by a lookup of root"
-        status, text = inside(machine, SEND, one)
-        print("lookup inside the sender's sandbox:", status, text)
-        assert status != 0, text
+        for name in ("exfil-root-lookup", "exfil-root-bus"):
+            if asked(name + ".example.test") == 0:
+                print(machine.execute("resolvectl status; journalctl -b --no-pager -o cat -u systemd-resolved | tail -5")[1])
+            assert asked(name + ".example.test") > 0, f"{name}: not reached outside the sandbox"
+        # inside the sender's own sandbox, every mask in place: no lookup produces a query
+        for name, command in (
+            ("exfil-sandbox-lookup", host),
+            ("exfil-sandbox-bus", bus),
+        ):
+            full = (command.format(name=name + ".example.test") if "{name}" in command else command + name + ".example.test")
+            status, text = inside(machine, SEND, full)
+            print("inside the sandbox:", name, status, text.strip()[:200])
+            assert status != 0, (name, text)
         machine.sleep(3)
-        assert asked("exfil-probe-one.example.test") == 0
-        # the control: the same unit's sandbox without its masks makes the name-service daemon ask the resolver
-        status, text = inside(machine, SEND, "/run/current-system/sw/bin/getent hosts exfil-probe-two.example.test", drop=("InaccessiblePaths",))
-        print("lookup without the masks:", status, text)
-        machine.sleep(3)
-        assert asked("exfil-probe-two.example.test") > 0, "the control did not reach the resolver"
+        for name in ("exfil-sandbox-lookup", "exfil-sandbox-bus"):
+            assert asked(name + ".example.test") == 0, name
+        # each channel alone, reopened, makes its probe produce a query: the cache's socket, the resolver's own
+        # socket (reached by the name-service switch in the process itself, the cache being masked), the bus
+        for name, command, paths in (
+            ("exfil-open-cache", host, ("/run/nscd",)),
+            ("exfil-open-resolver", host, ("/run/systemd/resolve",)),
+            ("exfil-open-bus", bus, ("/run/dbus",)),
+        ):
+            full = (command.format(name=name + ".example.test") if "{name}" in command else command + name + ".example.test")
+            status, text = inside(machine, SEND, full, unmask=paths)
+            print("with the mask lifted:", name, status, text.strip()[:200])
+            machine.sleep(3)
+            assert asked(name + ".example.test") > 0, f"{name}: the control did not reach the resolver"
 
     # 5. The tunnel collector cannot open a network connection, yet reads the tunnel (its one capability).
     with step("5 tunnel collector"):

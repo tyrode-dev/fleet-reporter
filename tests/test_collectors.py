@@ -12,7 +12,7 @@ from pathlib import Path
 import harness
 import support
 from fleet_reporter import collectors, format as fmt
-from fleet_reporter.config import TernConfig, UserUnitsConfig, WireguardConfig
+from fleet_reporter.config import SystemUnitsConfig, TernConfig, UserUnitsConfig, WireguardConfig
 
 NOW = 1_893_553_445.0
 
@@ -472,7 +472,6 @@ class WholePath(unittest.TestCase):
         m = harness.Machine(d / "machine", session_names=names)
         m.inventory = ["peer-1", "peer-2"]
         m.now = NOW
-        m.set_systemctl({})
         wg = wg_binary(d)
         tern = tern_binary(d)
         support.write_json(
@@ -500,6 +499,15 @@ class WholePath(unittest.TestCase):
             conf = d / ("wg.json" if role == "collect-wireguard" else "tern.json")
             out = subprocess.run([sys.executable, main, role, str(conf)], capture_output=True, check=True).stdout
             m.fragment(name, out)
+        harness.fake_systemctl(d, {})
+        config = support.write_json(
+            d / "system-units.json",
+            {"systemctl": str(d / "systemctl"), "systemUnits": [], "collectors": m.collector_units()},
+        )
+        out = subprocess.run(
+            [sys.executable, main, "collect-system-units", str(config)], capture_output=True, check=True
+        )
+        m.fragment("system-units.json", out.stdout)
         with support.Stub() as stub:
             code, lines = m.run(stub)
             assert code == 0 and lines == [], (code, lines)
@@ -565,11 +573,7 @@ class UserUnits(unittest.TestCase):
     """The unit that reads user units runs only this repository's code and `systemctl --user show`."""
 
     def systemctl(self, d: Path, states: dict) -> str:
-        path = d / "systemctl"
-        path.write_text(harness.FAKE_SYSTEMCTL.format(python=sys.executable))
-        path.chmod(0o755)
-        (d / "systemctl.json").write_text(json.dumps({"units": states}))
-        return str(path)
+        return str(harness.fake_systemctl(d, states))
 
     def test_the_declared_units_are_read(self):
         with support.tmpdir() as d:
@@ -622,6 +626,79 @@ class UserUnits(unittest.TestCase):
             )
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(fmt.check_fragment_data("user-units", json.loads(run.stdout)), [])
+
+
+class SystemUnits(unittest.TestCase):
+    """The unit that reads system unit states runs only this repository's code and `systemctl show`."""
+
+    COLLECTORS = ["fleet-status-wireguard.service", "fleet-status-tern-host-a.service"]
+
+    def config(self, d: Path, units: list[str], systemctl: str) -> SystemUnitsConfig:
+        data = {"systemctl": systemctl, "systemUnits": units, "collectors": self.COLLECTORS}
+        return SystemUnitsConfig.load(str(support.write_json(d / "system-units.json", data)))
+
+    def test_states_and_the_recorded_result_of_each_collector(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {
+                "example-daemon.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 1},
+                "fleet-status-wireguard.service": {
+                    "load": "loaded",
+                    "active": "failed",
+                    "sub": "failed",
+                    "result": "timeout",
+                },
+                "fleet-status-tern-host-a.service": {"load": "loaded", "active": "inactive", "sub": "dead"},
+            }
+            out = asyncio.run(
+                collectors.system_units(
+                    self.config(d, ["example-daemon.service"], str(harness.fake_systemctl(d, states)))
+                )
+            )
+        (unit,) = out["units"]
+        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-daemon", "system", "active"))
+        self.assertEqual(
+            out["results"],
+            {"fleet-status-wireguard.service": "timeout", "fleet-status-tern-host-a.service": "success"},
+        )
+        self.assertEqual(fmt.check_fragment_data("system-units", out), [])
+
+    def test_a_manager_that_does_not_answer_is_the_whole_section_failing_with_the_reason(self):
+        from fleet_reporter import units
+
+        with support.tmpdir() as d:
+            d = Path(d)
+            for mode, reason in (({"fail": 1}, "exit-failure"), ({"hang": True}, "timeout")):
+                with self.subTest(reason):
+                    old = units.SHOW_TIMEOUT_S
+                    units.SHOW_TIMEOUT_S = 0.5
+                    try:
+                        path = harness.fake_systemctl(d, {}, **mode)
+                        with self.assertRaises(collectors.Unavailable) as raised:
+                            asyncio.run(collectors.system_units(self.config(d, [], str(path))))
+                    finally:
+                        units.SHOW_TIMEOUT_S = old
+                    self.assertEqual(raised.exception.reason, reason)
+            with self.assertRaises(collectors.Unavailable) as raised:
+                asyncio.run(collectors.system_units(self.config(d, [], "/nonexistent")))
+            self.assertEqual(raised.exception.reason, "unavailable")
+
+    def test_the_role_writes_the_fragment_or_the_error_marker(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            main = str(support.ROOT / "src" / "main.py")
+            ok = support.write_json(
+                d / "ok.json",
+                {"systemctl": str(harness.fake_systemctl(d, {})), "systemUnits": [], "collectors": self.COLLECTORS},
+            )
+            run = subprocess.run([sys.executable, main, "collect-system-units", str(ok)], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(fmt.check_fragment_data("system-units", json.loads(run.stdout)), [])
+            bad = support.write_json(
+                d / "bad.json", {"systemctl": "/nonexistent", "systemUnits": [], "collectors": self.COLLECTORS}
+            )
+            run = subprocess.run([sys.executable, main, "collect-system-units", str(bad)], capture_output=True)
+            self.assertEqual(json.loads(run.stdout), {"error": "unavailable"})
 
 
 if __name__ == "__main__":

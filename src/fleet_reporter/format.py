@@ -372,7 +372,7 @@ def check_document(doc: Any) -> list[Violation]:
 def check_fragment_data(section: str, data: Any, with_id: bool = False) -> list[Violation]:
     """Validate the data part of one fragment against its part of the schema.
 
-    `section` is `wireguard`, `tern` or `user-units`. A `tern` fragment is one host (without its id); a
+    `section` is `wireguard`, `tern`, `user-units` or `system-units`. A `tern` fragment is one host (without its id); a
     `user-units` fragment is the user-scope unit states read by the unit that reads them.
     """
     c = _Check()
@@ -381,6 +381,21 @@ def check_fragment_data(section: str, data: Any, with_id: bool = False) -> list[
             check_wireguard_data(c, data["interfaces"], "/interfaces")
     elif section == "tern":
         check_tern_host(c, data, "", with_id=with_id)
+    elif section == "system-units":
+        # Internal hand-off (not part of the published snapshot): the declared system units' states and the recorded
+        # result of each collector unit.
+        if c.obj(data, "", ("units", "results")):
+            check_units_data(c, data["units"], "/units")
+            for i, unit in enumerate(data["units"] if isinstance(data["units"], list) else []):
+                if isinstance(unit, dict) and unit.get("scope") != "system":
+                    c.add("bad-value", f"/units/{i}/scope")
+            results = data["results"]
+            if not isinstance(results, dict):
+                c.add("wrong-type", "/results")
+            else:
+                for name, word in results.items():
+                    if not isinstance(name, str) or not isinstance(word, str) or not WORD_RE.fullmatch(word):
+                        c.add("bad-value", f"/results/{name}")
     elif section == "user-units":
         if c.obj(data, "", ("units",)):
             check_units_data(c, data["units"], "/units")
