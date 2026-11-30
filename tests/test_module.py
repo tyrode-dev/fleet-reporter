@@ -450,7 +450,6 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(sc["IPAddressDeny"], "any")
         self.assertEqual(sorted(as_list(sc["RestrictAddressFamilies"])), ["AF_NETLINK", "AF_UNIX"])
         self.assertEqual((sc["ProtectSystem"], sc["ProtectHome"], sc["PrivateDevices"]), ("strict", True, True))
-        self.assertEqual(sc["RuntimeDirectoryPreserve"], "no")
         self.assertEqual(sc["Type"], "oneshot")
         self.assertEqual(sc["NoNewPrivileges"], True)
         self.assertEqual(sc["MemoryDenyWriteExecute"], True)
@@ -460,6 +459,17 @@ class Rehearsal(unittest.TestCase):
         for writable in ("ReadWritePaths", "BindPaths", "StateDirectory", "LoadCredential"):
             self.assertNotIn(writable, sc)
         self.assertEqual(unit["wantedBy"], [])
+
+    def test_the_sender_and_the_leak_check_agree_on_everything_that_decides_whether_the_directory_is_private(self):
+        # a dynamic user's runtime directory is private unless it is removed when the unit stops, so a unit that
+        # disagrees makes systemd migrate the directory back and forth at every run
+        keys = ("DynamicUser", "User", "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve")
+        send = self.BARE["units"]["fleet-status-send"]["serviceConfig"]
+        leak = self.BARE["units"]["fleet-status-leak-check"]["serviceConfig"]
+        for key in keys:
+            self.assertEqual(send[key], leak[key], key)
+        self.assertEqual(leak["RuntimeDirectoryPreserve"], "yes")
+        self.assertIs(leak["DynamicUser"], True)
 
     def test_the_leak_check_is_told_names_never_secrets(self):
         cfg = config_of(self.BARE, "fleet-status-leak-check")
@@ -485,6 +495,10 @@ class Rehearsal(unittest.TestCase):
             ("fleet-status-send.service", "fleet-status-leak-check.service", True),
         )
         self.assertTrue(cfg["journalctl"].endswith("/bin/journalctl"))
+        self.assertTrue(cfg["systemctl"].endswith("/bin/systemctl"))
+        # a rehearsal line is trusted for five intervals of the timer, derived from it
+        interval = int(REPORT["timer"]["timerConfig"]["OnUnitActiveSec"].removesuffix("s"))
+        self.assertEqual(cfg["maxAgeS"], 5 * interval)
 
     def test_the_new_refusals(self):
         for name in (
@@ -530,6 +544,14 @@ class UserUnits(unittest.TestCase):
             with self.subTest(host):
                 self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/user"])
         self.assertEqual(UNITS["fleet-status-tern-host-b"]["serviceConfig"]["ProtectHome"], "read-only")
+
+    def test_every_workspace_program_unit_has_a_network_namespace_of_its_own(self):
+        # they have no network, and with it no abstract socket of the account's (those belong to a network namespace)
+        for host in ("host-a", "host-b"):
+            with self.subTest(host):
+                self.assertIs(UNITS[f"fleet-status-tern-{host}"]["serviceConfig"]["PrivateNetwork"], True)
+        # the tunnel collector reads the host's interfaces over netlink: it must stay in the host's namespace
+        self.assertNotIn("PrivateNetwork", UNITS["fleet-status-wireguard"]["serviceConfig"])
 
     def test_the_workspace_program_s_unit_never_sees_the_runtime_directory(self):
         for host in ("host-a", "host-b"):

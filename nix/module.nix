@@ -132,8 +132,13 @@ let
       )
     );
   };
+  # The timer's interval, in seconds: the result command trusts a rehearsal line for a few of them, no more.
+  intervalS = 60;
+  maxAgeIntervals = 5;
   resultConfig = config' "rehearsal-result" {
     journalctl = "${config.systemd.package}/bin/journalctl";
+    systemctl = "${config.systemd.package}/bin/systemctl";
+    maxAgeS = intervalS * maxAgeIntervals;
     senderUnit = "fleet-status-send.service";
     leakUnit = leakService;
     userUnitsDeclared = cfg.userUnits != [ ];
@@ -294,6 +299,9 @@ let
           # [test] Whatever `ProtectHome` leaves, `/run/user` (the user manager's and agents' sockets, which a
           # process of the account could use to start an unsandboxed process) is not there for the workspace program.
           InaccessiblePaths = [ "-/run/user" ];
+          # [test] A network namespace of its own: the unit has no network, and with it no abstract socket of the
+          # account's (they belong to a network namespace). Filesystem sockets (the daemon's) are not affected.
+          PrivateNetwork = true;
         };
     };
 
@@ -336,6 +344,18 @@ let
     "/var/lib/sss"
   ];
   rehearsalUser = "fleet-status-rehearsal";
+  # The sender and the leak check name the same runtime directory and must agree on everything that decides whether
+  # systemd keeps it private (a dynamic user's directory lives under /run/private): the user, `DynamicUser` and, because
+  # a dynamic user's runtime directory is private unless it is removed when the unit stops, `RuntimeDirectoryPreserve`.
+  # With one definition for both there is no migration of the directory between them at each run. The leak check
+  # removes the snapshot itself, as soon as it has read it.
+  sharedRuntime = {
+    DynamicUser = true;
+    User = rehearsalUser;
+    RuntimeDirectory = rehearsalDirectory;
+    RuntimeDirectoryMode = "0700";
+    RuntimeDirectoryPreserve = "yes";
+  };
 
   # [test] In rehearsal sending is impossible, not skipped: no address family but the local sockets,
   # and no address at all.
@@ -349,14 +369,12 @@ let
     # which can carry data out. The sender never resolves a name; the sockets of those services are masked (a path
     # that does not exist is ignored). What stays reachable: the journal (README).
     InaccessiblePaths = map (p: "-${p}") (maskedPaths ++ busPaths ++ nameServicePaths);
-    # The sender and the leak check share one dynamic user, so that the snapshot can stay mode 0600.
-    User = rehearsalUser;
+    # The sender and the leak check share one dynamic user and one runtime directory (`sharedRuntime`), so that the
+    # snapshot can stay mode 0600. It is kept there for the leak check; the key of the run is made there and deleted
+    # at once.
     StandardError = "null"; # nothing but the one line, which the program itself writes, reaches the journal
-    # The snapshot is kept here, mode 0600, for the leak check; the key of the run is made here and deleted at once.
-    RuntimeDirectory = rehearsalDirectory;
-    RuntimeDirectoryMode = "0700";
-    RuntimeDirectoryPreserve = "yes"; # the leak check removes it when it has read the snapshot
-  };
+  }
+  // sharedRuntime;
 
   sendService = hardeningFor // {
     description =
@@ -400,31 +418,29 @@ let
   leakCheckService = hardeningFor // {
     description = "Fleet status: search the rehearsal snapshot for what must never appear";
     after = [ "fleet-status-send.service" ];
-    serviceConfig = common // {
-      ExecStart = "${python} -B -s -E ${main} leak-check ${leakConfig}";
-      DynamicUser = true;
-      User = rehearsalUser;
-      RuntimeDirectory = rehearsalDirectory;
-      RuntimeDirectoryMode = "0700";
-      RuntimeDirectoryPreserve = "no"; # the snapshot goes when the check has read it
-      AmbientCapabilities = [ "CAP_NET_ADMIN" ]; # `wg show` of the tunnel
-      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
-      IPAddressDeny = "any";
-      RestrictAddressFamilies = [
-        "AF_NETLINK"
-        "AF_UNIX"
-      ];
-      ProtectHome = true;
-      PrivateDevices = true;
-      ProtectProc = "invisible";
-      ProcSubset = "pid";
-      StandardError = "null";
-      InaccessiblePaths = [
-        "-/run/secrets"
-        "-/run/user"
-        "-${fragmentDir}"
-      ];
-    };
+    serviceConfig =
+      common
+      // sharedRuntime
+      // {
+        ExecStart = "${python} -B -s -E ${main} leak-check ${leakConfig}";
+        AmbientCapabilities = [ "CAP_NET_ADMIN" ]; # `wg show` of the tunnel
+        CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
+        IPAddressDeny = "any";
+        RestrictAddressFamilies = [
+          "AF_NETLINK"
+          "AF_UNIX"
+        ];
+        ProtectHome = true;
+        PrivateDevices = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        StandardError = "null";
+        InaccessiblePaths = [
+          "-/run/secrets"
+          "-/run/user"
+          "-${fragmentDir}"
+        ];
+      };
   };
 
   systemUnitsUnit = "fleet-status-system-units.service";
@@ -763,7 +779,7 @@ in
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "1min";
-        OnUnitActiveSec = "60s";
+        OnUnitActiveSec = "${toString intervalS}s";
         AccuracySec = "5s";
         Unit = "fleet-status-send.service";
       };

@@ -598,6 +598,51 @@ class WholePath(unittest.TestCase):
         self.assertLessEqual(strings, allowed)
 
 
+class StateWords(unittest.TestCase):
+    """A state word is from the service manager's fixed vocabulary, or `unknown`: a user manager can say anything."""
+
+    def test_words_of_the_vocabulary_pass_and_others_are_unknown(self):
+        from fleet_reporter import units
+
+        props = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "Result": "success"}
+        row = units.entry("x.service", props, "user", 100.0)
+        self.assertEqual(
+            (row["load"], row["active"], row["sub"], row["result"]), ("loaded", "active", "running", "success")
+        )
+        for field, key, word in (
+            ("load", "LoadState", "example-tern"),
+            ("active", "ActiveState", "vpnbox"),
+            ("sub", "SubState", "example-tern"),
+            ("result", "Result", "vpnbox"),
+            ("sub", "SubState", "running-away"),
+            ("result", "Result", "SUCCESS-x"),
+        ):
+            with self.subTest(field=field, word=word):
+                row = units.entry("x.service", {**props, key: word}, "user", 100.0)
+                self.assertEqual(row[field], "unknown")
+        # the word of another field is not a word of this one
+        self.assertEqual(units.entry("x.service", {**props, "Result": "running"}, "user", 1.0)["result"], "unknown")
+
+    def test_the_recorded_result_of_a_collector_is_from_the_vocabulary_too(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {"fleet-status-wireguard.service": {"load": "loaded", "result": "vpnbox"}}
+            cfg = SystemUnitsConfig.load(
+                str(
+                    support.write_json(
+                        d / "c.json",
+                        {
+                            "systemctl": str(harness.fake_systemctl(d, states)),
+                            "systemUnits": [],
+                            "collectors": ["fleet-status-wireguard.service"],
+                        },
+                    )
+                )
+            )
+            out = asyncio.run(collectors.system_units(cfg))
+        self.assertEqual(out["results"], {"fleet-status-wireguard.service": "unknown"})
+
+
 class UserUnits(unittest.TestCase):
     """The unit that reads user units runs only this repository's code and `systemctl --user show`."""
 

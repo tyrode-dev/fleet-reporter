@@ -135,15 +135,28 @@ async def check(cfg: LeakCheckConfig) -> str:
     return rehearsal.leak_line(result=result, snapshot=snapshot, error="none", checked=checked, found=found)
 
 
+def remove_snapshot(config_path: str) -> None:
+    """The snapshot goes as soon as the check has read it, whatever the verdict. The unit keeps its runtime directory
+    (it must agree with the sender's on everything that decides whether systemd keeps it private), so it is this
+    program that removes the snapshot."""
+    try:
+        os.unlink(LeakCheckConfig.load(config_path).snapshot)
+    except (OSError, ConfigError):
+        pass
+
+
 def run(config_path: str, write: Callable[[str], None]) -> int:
     """Always one line, whatever happens; the text of an exception is never written (it could carry a value)."""
     try:
         try:
-            cfg = LeakCheckConfig.load(config_path)
-        except ConfigError:
-            write(rehearsal.leak_line(result="error", snapshot="absent", error="config", checked={}, found={}))
-            return 1
-        line = asyncio.run(check(cfg))
+            try:
+                cfg = LeakCheckConfig.load(config_path)
+            except ConfigError:
+                write(rehearsal.leak_line(result="error", snapshot="absent", error="config", checked={}, found={}))
+                return 1
+            line = asyncio.run(check(cfg))
+        finally:
+            remove_snapshot(config_path)
     except Exception:  # noqa: BLE001
         write(rehearsal.leak_line(result="error", snapshot="absent", error="internal", checked={}, found={}))
         return 1

@@ -172,10 +172,15 @@ let
         };
       }
       // pkgs.lib.optionalAttrs (sessionNames != null) { inherit sessionNames; };
-      virtualisation.memorySize = 1280;
+      virtualisation.memorySize = 1280; # two guests; 1024 MiB made a collector exceed its 5 s child timeout in the emulated guest
       virtualisation.cores = 2;
-      # Test only: the runs below are started by hand, so the timer never starts one in the middle of another.
-      systemd.timers.fleet-status.wantedBy = pkgs.lib.mkForce [ ];
+      # Test only: the runs below are started by hand, so the timer never starts one in the middle of another. The timer
+      # stays active, as on a real machine: an active timer keeps the service it triggers loaded, and a loaded unit is
+      # what keeps the time and the result of its latest run (an unloaded one has forgotten them).
+      systemd.timers.fleet-status.timerConfig = {
+        OnBootSec = pkgs.lib.mkForce "1d";
+        OnUnitActiveSec = pkgs.lib.mkForce "1d";
+      };
       # Test only: a guest without hardware virtualisation is emulated, and starting the program takes seconds of
       # CPU there; the production limit (30 s) is not what is being tested. `hostATimeout` is shorter than the
       # collector's own child timeout in the guest that checks the unit's result.
@@ -320,13 +325,23 @@ pkgs.testers.runNixOSTest {
         for word in ("session-1", "peer-1", "tern-a", "tern-b", "example-user-unit"):
             assert word not in journal, (unit, word)
     assert len(lines(machine, SEND, "fleet-status-rehearsal v1")) == 1
-    # the snapshot and the throwaway key are gone once the leak check has read the snapshot
-    machine.succeed("test ! -e /run/fleet-status-rehearsal")
+    # the snapshot and the throwaway key are gone once the leak check has read the snapshot; the runtime directory stays
+    # (the two units agree on it), private to the dynamic user: mode 0700, owned by neither root nor anyone else
+    machine.succeed("test ! -e /run/fleet-status-rehearsal/snapshot.json")
+    machine.succeed("test -z \"$(ls -A /run/private/fleet-status-rehearsal)\"")
+    owner = machine.succeed("stat -c '%a %u' /run/private/fleet-status-rehearsal").split()
+    assert owner[0] == "700" and owner[1] not in ("0",), owner
     machine.fail("find / -xdev -name 'rehearsal-key*' 2>/dev/null | grep -q .")
     # in rehearsal the sender can open no address family but the local socket, and no address
     assert machine.succeed("systemctl show --value -p RestrictAddressFamilies " + SEND).strip() == "AF_UNIX"
     denied = machine.succeed("systemctl show --value -p IPAddressDeny " + SEND).split()
     assert len(denied) == 2 and all(x.endswith("/0") for x in denied), denied  # every IPv4 and IPv6 address
+
+    # 1b. The sender and the leak check agree on the runtime directory: after two runs the service manager has written
+    #     no line about migrating it, nor about a dynamic user turned off.
+    rehearse(machine)
+    migration = machine.succeed("journalctl -b --no-pager -o cat | grep -E 'pre-existing|migrating|previously had DynamicUser' || true")
+    assert migration.strip() == "", migration
 
     # 2. A hung collector: the daemon of host-a hangs, its section is an error, everything else is intact.
     machine.succeed("touch /etc/fleet-test-hang-host-a")
@@ -340,6 +355,31 @@ pkgs.testers.runNixOSTest {
     sender_line, leak_line = rehearse(machine)
     status, text = result(machine)
     assert status == 0, text
+
+    # 2b. The verdict is for the sender's LATEST run: after a pass, a run that fails with an exit code and one that
+    #     times out (both write no line) are NOT PASSED although an older pass is still in the journal.
+    with step("2b latest run"):
+        sender_line, leak_line = rehearse(machine)
+        status, text = result(machine)
+        assert status == 0 and "PASSED" in text, text
+        dropin = "/run/systemd/system/fleet-status-send.service.d"
+        for name, config, reason in (
+            ("exit code", "ExecStartPre=${pkgs.coreutils}/bin/false", "exit-code"),
+            ("timeout", "ExecStartPre=${pkgs.coreutils}/bin/sleep 60\nTimeoutStartSec=3", "timeout"),
+        ):
+            machine.succeed(f"mkdir -p {dropin} && printf '[Service]\\n{config}\\n' > {dropin}/test.conf && systemctl daemon-reload")
+            machine.sleep(2)  # a start later than the old line, in seconds
+            status, _ = machine.execute("systemctl start " + SEND)
+            assert status != 0
+            assert machine.succeed("systemctl show --value -p Result " + SEND).strip() == reason, name
+            status, text = result(machine)
+            assert status == 1 and "NOT PASSED" in text and f"result {reason}" in text, (name, status, text)
+            assert "rehearsal: PASSED" not in text, text
+        machine.succeed(f"rm -r {dropin} && systemctl daemon-reload")
+        machine.sleep(2)
+        sender_line, leak_line = rehearse(machine)
+        status, text = result(machine)
+        assert status == 0 and "PASSED" in text, text
 
     # 3. A planted leak (names mode): a peer named like a key is caught by class and count, never shown.
     sender_line, leak_line = rehearse(leaky)
@@ -488,6 +528,12 @@ pkgs.testers.runNixOSTest {
         status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test", drop=("ProtectHome", "InaccessiblePaths"))
         assert status == 0 and "home-synthetic" in text, text  # the control: the file is readable by the account
 
+    # 8a. The workspace-program units (with and without `readsHome`) have a network namespace of their own: an
+    #     abstract socket is unreachable from them; the control lifts that one property.
+    with step("8a abstract socket from the workspace units"):
+        for unit in (TERN_B, TERN_C):
+            refused(machine, unit, f"{PY} ${connectProbe} @fleet-test-abstract", ("PrivateNetwork",), "connected", "abstract socket from " + unit)
+
     # 8b. The unit that reads the user units reads them, through the one socket it is given, and sees no more of
     #     the runtime directory.
     with step("8b user units unit"):
@@ -497,6 +543,19 @@ pkgs.testers.runNixOSTest {
         assert status == 0 and text.split() == ["systemd"], text
         status, text = inside(machine, USER_UNITS, "${pkgs.coreutils}/bin/ls /run/user/1500/systemd")
         assert status == 0 and text.split() == ["private"], text
+
+    # 9. A WireGuard interface of the machine that the module does not declare and whose name is valid for the kernel
+    #    (`wg show all` lists it): the leak check reads it and passes; renaming it is not needed.
+    with step("9 unusual interface name"):
+        machine.succeed("${pkgs.iproute2}/bin/ip link add 'wg+x' type wireguard")
+        try:
+            sender_line, leak_line = rehearse(machine)
+            assert has(leak_line, "result=pass", "error=none"), leak_line
+            assert "wg+x" not in leak_line
+            status, text = result(machine)
+            assert status == 0, text
+        finally:
+            machine.succeed("${pkgs.iproute2}/bin/ip link del 'wg+x'")
 
     assert not failures, failures
   '';

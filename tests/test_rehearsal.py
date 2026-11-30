@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import stat
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -105,6 +106,48 @@ class Modes(unittest.TestCase):
     def test_a_host_without_sessions_is_counted_as_none(self):
         doc = test_sender.fixture("counts-only")
         self.assertEqual(rehearsal._doc_counts(doc)["sessions"], 0)
+
+
+class NoCopyOutsideTheRuntimeDirectory(unittest.TestCase):
+    def test_no_file_that_carries_the_snapshot_is_created_outside_the_runtime_directory(self):
+        created = []
+        real = tempfile.mkstemp
+
+        def spy(*args, **kw):
+            fd, path = real(*args, **kw)
+            created.append(path)
+            return fd, path
+
+        with support.tmpdir() as d, support.tmpdir() as elsewhere:
+            m = harness.Machine(Path(d))
+            old = tempfile.tempdir
+            tempfile.tempdir = elsewhere  # what the unit's private /tmp is: somewhere on the host's disk
+            try:
+                with mock.patch.object(tempfile, "mkstemp", spy):
+                    code, lines = rehearse(m)
+            finally:
+                tempfile.tempdir = old
+            self.assertEqual(code, 0, lines)
+            self.assertTrue(created)
+            runtime = os.path.realpath(m.runtime)
+            for path in created:
+                self.assertEqual(os.path.dirname(os.path.realpath(path)), runtime, path)
+            self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_sign_writes_its_message_where_it_is_told(self):
+        seen = []
+        real = tempfile.mkstemp
+
+        def spy(*args, **kw):
+            seen.append(kw.get("dir"))
+            return real(*args, **kw)
+
+        with support.tmpdir() as d:
+            m = harness.Machine(Path(d))
+            key = m.credentials / "signing-key"
+            with mock.patch.object(tempfile, "mkstemp", spy):
+                asyncio.run(signing.sign(support.OPENSSL, str(key), b"message", directory=str(m.credentials)))
+        self.assertEqual(seen, [str(m.credentials)])
 
 
 class ExceptionPath(unittest.TestCase):

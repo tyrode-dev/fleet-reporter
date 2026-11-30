@@ -6,7 +6,7 @@ import re
 import time
 
 from .children import run_child
-from .format import WORD_RE, normalise_label
+from .format import normalise_label
 
 PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "Result", "ActiveEnterTimestampMonotonic")
 SHOW_TIMEOUT_S = 10
@@ -58,10 +58,32 @@ async def show(systemctl: str, names: list[str], *, user: bool) -> dict[str, dic
     return parsed
 
 
-def word(value: str | None) -> str:
+#: The service manager's own vocabulary for each state word. A word outside it (a user manager belongs to the
+#: account that runs it, and could say anything) is written as `unknown`, never passed on.
+VOCABULARY: dict[str, frozenset[str]] = {
+    "load": frozenset("stub loaded not-found bad-setting error merged masked".split()),
+    "active": frozenset("active reloading inactive failed activating deactivating maintenance refreshing".split()),
+    "sub": frozenset(
+        """dead condition start-chown-permissions start-pre start start-post running exited reload reload-signal
+        reload-notify stop stop-watchdog stop-sigterm stop-sigkill stop-post final-watchdog final-sigterm final-sigkill
+        failed dead-before-auto-restart failed-before-auto-restart dead-resources-pinned auto-restart
+        auto-restart-queued cleaning start-chown stop-pre stop-pre-sigterm stop-pre-sigkill listening waiting elapsed
+        active mounting mounting-done mounted remounting remounting-sigterm remounting-sigkill unmounting
+        unmounting-sigterm unmounting-sigkill abandoned activating-done deactivating-sigterm deactivating-sigkill
+        tentative plugged""".split()
+    ),
+    "result": frozenset(
+        """success resources protocol timeout exit-code signal core-dump watchdog start-limit-hit oom-kill
+        skip-condition exec-condition trigger-limit-hit service-failed-permanent service-start-limit-hit
+        unit-start-limit-hit exceeded""".split()
+    ),
+}
+
+
+def state_word(field: str, value: str | None) -> str:
+    """A state word of `field` from the manager's fixed vocabulary (see `VOCABULARY`), else `unknown`."""
     text = (value or "").strip().lower()
-    text = re.sub(r"[^a-z-]", "-", text)[:24]
-    return text if WORD_RE.fullmatch(text) else "unknown"
+    return text if text in VOCABULARY[field] else "unknown"
 
 
 def unit_id(name: str) -> str:
@@ -84,7 +106,7 @@ def unknown_entry(name: str, scope: str) -> dict[str, object]:
 def entry(name: str, props: dict[str, str], scope: str, mono_s: float | None = None) -> dict[str, object]:
     """The `services.units` entry of one unit."""
     now_us = (time.clock_gettime(time.CLOCK_MONOTONIC) if mono_s is None else mono_s) * 1_000_000
-    active = word(props.get("ActiveState"))
+    active = state_word("active", props.get("ActiveState"))
     since: int | None = None
     entered = props.get("ActiveEnterTimestampMonotonic", "0")
     if active in ("active", "reloading") and entered.isdigit() and int(entered) > 0:
@@ -92,9 +114,9 @@ def entry(name: str, props: dict[str, str], scope: str, mono_s: float | None = N
     return {
         "id": unit_id(name),
         "scope": scope,
-        "load": word(props.get("LoadState")),
+        "load": state_word("load", props.get("LoadState")),
         "active": active,
-        "sub": word(props.get("SubState")),
-        "result": word(props.get("Result")),
+        "sub": state_word("sub", props.get("SubState")),
+        "result": state_word("result", props.get("Result")),
         "sinceS": since,
     }

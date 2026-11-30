@@ -118,14 +118,21 @@ class LeakCheckConfig:
 @dataclass(frozen=True)
 class ResultConfig:
     journalctl: str
+    systemctl: str
     sender_unit: str
     leak_unit: str
     user_units_declared: bool
+    #: A rehearsal line older than this (seconds; a few intervals of the timer) is not the latest run's.
+    max_age_s: int
 
     @classmethod
     def load(cls, path: str) -> ResultConfig:
-        d = _load(path, ("journalctl", "senderUnit", "leakUnit", "userUnitsDeclared"))
-        return cls(d["journalctl"], d["senderUnit"], d["leakUnit"], bool(d["userUnitsDeclared"]))
+        d = _load(path, ("journalctl", "systemctl", "senderUnit", "leakUnit", "userUnitsDeclared", "maxAgeS"))
+        if not isinstance(d["maxAgeS"], int) or isinstance(d["maxAgeS"], bool) or d["maxAgeS"] <= 0:
+            raise ConfigError("maxAgeS")
+        return cls(
+            d["journalctl"], d["systemctl"], d["senderUnit"], d["leakUnit"], bool(d["userUnitsDeclared"]), d["maxAgeS"]
+        )
 
 
 @dataclass(frozen=True)

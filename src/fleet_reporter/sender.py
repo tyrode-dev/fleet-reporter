@@ -377,7 +377,7 @@ async def rehearse(cfg: SenderConfig, write: Callable[[str], None], now: Callabl
     try:
         await generate_key(cfg.openssl, key)
         message = signed_bytes(audience, REHEARSAL_KEY_ID, int(moment), body)
-        signature = await sign(cfg.openssl, key, message)
+        signature = await sign(cfg.openssl, key, message, directory=runtime)
         signature_state = (
             "verified" if await verify(cfg.openssl, key, message, signature, directory=runtime) else "unverified"
         )

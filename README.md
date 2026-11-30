@@ -88,7 +88,7 @@ Five kinds of service (six in rehearsal: the leak check; the Tern collector is o
 | Unit | Runs as | May | May not |
 |---|---|---|---|
 | `fleet-status-wireguard` | dynamic user, ambient `CAP_NET_ADMIN` only | ask the kernel for WireGuard state over netlink | open an IP socket (`IPAddressDeny=any`, `AF_NETLINK AF_UNIX`); take any input |
-| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network; hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets): `/run/user` is inaccessible to it whatever `readsHome` says, because `ProtectHome=read-only` would leave it visible and a process of the account could then start an unsandboxed process through its user manager |
+| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network (a network namespace of its own, so no abstract socket of the account's either); hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets): `/run/user` is inaccessible to it whatever `readsHome` says, because `ProtectHome=read-only` would leave it visible and a process of the account could then start an unsandboxed process through its user manager |
 | `fleet-status-user-units` (when `userUnits` is set) | the carrier account | run this repository's code and `systemctl --user show`, through the one socket `/run/user/<uid>/systemd/private`, which it can use to talk to **that account's user manager** (and so, in principle, to start units there: it runs no workspace program and nothing else of the program's, and has no network) | use the network; see any other file of the runtime directory or any home directory |
 | `fleet-status-system-units` | dynamic user, no capability, after the collectors | run this repository's code and `systemctl show` (over the system bus) for the declared `systemUnits` and for the recorded `Result` of each collector unit; hand both over in its fragment | use the network; write anywhere |
 | `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments; sign with the credential; post over HTTPS; resolve the endpoint's name | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key; **talk to the service manager or anything on the system bus** (its socket is masked) |
@@ -243,7 +243,7 @@ The module has two states. Both run the same units, with the same accounts, sand
 | Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId` and `signingKeyFile` may be unset) |
 | Sender's network | IPv4 and IPv6, the name-service daemon's and the resolver's sockets (to resolve the endpoint), the journal; link-local, multicast and `denyAddresses` refused; the system bus and the Nix daemon's socket masked | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, a network namespace of its own, and the bus, Nix daemon, name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
 | Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged, no core dump (`LimitCORE=0`). A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
-| Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only in the sender's runtime directory (`/run/private/fleet-status-rehearsal/snapshot.json`, reached as `/run/fleet-status-rehearsal/`; mode 0600, replaced at each run) until the leak check has read it and removed it |
+| Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only in the sender's runtime directory (`/run/private/fleet-status-rehearsal/snapshot.json`, reached as `/run/fleet-status-rehearsal/`; mode 0600, replaced at each run) until the leak check has read it and removed it itself. The directory (mode 0700, the dynamic user's) is declared identically by the sender and the leak check (same dynamic user, same `RuntimeDirectoryPreserve=yes`), so the service manager keeps it private between them and never migrates it; it stays, empty, until the next reboot |
 | Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below; nothing on standard error |
 | Extra | nothing | the unit `fleet-status-leak-check` and the command `fleet-status-rehearsal-result` |
 
@@ -255,12 +255,21 @@ Run, as any account that can read the journal, and without privilege:
 fleet-status-rehearsal-result
 ```
 
-It changes nothing. It prints `rehearsal: PASSED` and exits 0 when every one of these holds for the latest run, and otherwise prints `rehearsal: NOT PASSED` with one plain sentence per problem and exits 1 (exit 2: the journal could not be read):
+It changes nothing. **The verdict is for the sender unit's LATEST run**, not for the newest line in the journal: it asks the service manager (no privilege needed) when that unit last started and how that run ended, and counts a rehearsal line only if that run wrote it and it is recent. It prints `rehearsal: PASSED, for the sender's latest run` and exits 0 when every one of these holds, and otherwise prints `rehearsal: NOT PASSED` with one plain sentence per problem and exits 1 (exit 2: the journal or the service manager could not be read):
+
+- the sender's latest run ended with `success` (a run that failed or timed out is named with its result, whatever an older line says), is not still in progress, and has written a rehearsal line newer than its own start (a run that wrote none is said so);
+- that line is not older than **five intervals of the timer, 300 s** (the bound is derived from the timer's 60 s interval in the module); a pass that is old with nothing since is NOT PASSED;
+- the leak check's own unit ran after that sender run, ended normally (`success`, or `exit-code` for a leak it found) and wrote its line after its own start; otherwise it "has not reported", never PASSED. The service manager's times are those since the machine started: after a reboot nothing has run yet and the command says so. The manager keeps a finished run's time and result only while the unit stays loaded, which it does while the timer is active (the normal case); if the sender unit has been unloaded the command also says it has not run, and fails closed.
+
+And:
+
 
 - every section (`wireguard`, `services`, `tern`) is `ok`; a collector that failed shows as its section in error with its `stage.reason` code;
 - the snapshot is valid (`schema=valid`) and its signature verified (`signature=verified`);
 - the leak check found nothing (`found=0` for each class) and could read its inventory and the snapshot;
 - the declared user units were positively read (`userunits.read` equals `userunits`).
+
+The `services` section (the system and user units' states) is kept unchanged for now and is planned for removal in a later revision of the format: machine and service facts will come from a separate inventory. The state words of a unit are mapped to the service manager's fixed vocabulary, and written `unknown` otherwise (a user manager belongs to the account that runs it).
 
 The lines behind it are written by the units themselves (`journalctl -u fleet-status-send -u fleet-status-leak-check`). Every token is a word from a closed list or a number: no name, label, address or key a collector controls ever appears, and neither unit writes anything to standard error.
 
@@ -290,6 +299,8 @@ fleet-status-leak-check v1 result=pass snapshot=present error=none keys.checked=
 | `error.collect.unavailable` | the collector ran and said it had no answer (the daemon's socket is missing or it answered malformed) | check that the daemon runs as that account and that `environment` names its socket |
 | `error.collect.no-output` | no fragment was found | the unit did not run, or its output file is missing |
 | `error.handoff.*` | the sender refused a fragment (`oversize`, `not-regular-file`, `invalid`, `unknown-peer-name`) | `unknown-peer-name`: a peer the table does not name reached a named field; add it to `peerTable` |
+| `the sender's latest run did not succeed (result …)` / `no rehearsal line is newer than the sender's latest start` / `older than 300 s` / `a sender run is in progress` / `has not run since the machine started` | the latest run of the sender unit timed out, failed, wrote no line, or is too old to speak for the machine now | `systemctl status fleet-status-send` and `journalctl -u fleet-status-send` for that run (they carry no value); then wait for the next timer run and read again |
+| `the leak check has not reported` / `did not end normally` / `is still running` | the leak check did not run after the latest sender run, or ended abnormally | `systemctl status fleet-status-leak-check`; read again after the next run |
 | `userunits.read` below `userunits` | the unit that reads user units could not read some or all (`unknown` states): the account's user manager is not running, or its socket is absent | `systemctl --user -M <account>@ status`; the units come out `unknown`, never absent |
 | `result=pass` / `fail` / `error` | the leak check found nothing / found something / could not decide | on `fail` see the class below; on `error` see `error=` |
 | `<class>.found=<n>` (`keys`, `endpoints`, `addresses`, `accounts`, `homes`) | `<n>` items of that class are in the snapshot in a form the check covers (below) | **a real finding**: a secret or an inventory item reached a label. Find which field carries it (the check never prints the item) and fix the source before normal operation |

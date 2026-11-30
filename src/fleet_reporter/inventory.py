@@ -10,7 +10,9 @@ import ipaddress
 import re
 
 KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
-INTERFACE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,14}")
+#: What the kernel accepts as an interface name: up to 15 characters, no whitespace, `/` or `:`, and not `.` or `..`.
+#: `wg show all` lists every interface of the machine, declared or not. The name is never written out by the check.
+INTERFACE_RE = re.compile(r"[^\s/:]{1,15}")
 HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 SCOPE_RE = re.compile(r"[A-Za-z0-9._-]{1,15}")
 #: What a label can carry: the collector replaces every other character with `_`.
@@ -33,7 +35,7 @@ def _rows(text: str, columns: int, code: str) -> list[list[str]]:
         if not line:
             continue  # only a truly empty line; a line of blanks is not a row of the grammar
         parts = line.split("\t")
-        if len(parts) != columns or not INTERFACE_RE.fullmatch(parts[0]):
+        if len(parts) != columns or not INTERFACE_RE.fullmatch(parts[0]) or parts[0] in (".", ".."):
             raise InventoryError(code)
         rows.append(parts)
     return rows

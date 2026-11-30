@@ -174,7 +174,7 @@ async def system_units(cfg: SystemUnitsConfig) -> dict[str, Any]:
         raise Unavailable(exc.reason) from None
     return {
         "units": [units.entry(n, props[n], "system") for n in cfg.system_units],
-        "results": {n: units.word(props[n].get("Result")) for n in cfg.collectors},
+        "results": {n: units.state_word("result", props[n].get("Result")) for n in cfg.collectors},
     }
 
 

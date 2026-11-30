@@ -50,7 +50,7 @@ class Grammar(unittest.TestCase):
 
     def test_malformed_rows_make_the_inventory_unusable(self):
         bad = {
-            "peers": ["wg-a\tshort\n", f"wg-a\t{KEY_A}\textra\n", f"{KEY_A}\n", f"-bad\t{KEY_A}\n"],
+            "peers": ["wg-a\tshort\n", f"wg-a\t{KEY_A}\textra\n", f"{KEY_A}\n", f"\t{KEY_A}\n"],
             "endpoints": [
                 f"wg-a\t{KEY_A}\t192.0.2.7\n",  # no port
                 f"wg-a\t{KEY_A}\t192.0.2.7:99999\n",
@@ -84,6 +84,29 @@ class Grammar(unittest.TestCase):
                     with self.assertRaises(inventory.InventoryError) as raised:
                         parsers[name](text)
                     self.assertEqual(raised.exception.code, name)
+
+    def test_every_interface_name_the_kernel_accepts_is_read_and_the_others_are_refused(self):
+        # `wg show all` lists every interface of the machine, declared or not
+        for name in ("wg+1", "wg=home", "-wg", "wg@x", "wg#1", "wg_1", "WG-a", "a" * 15, "wg.1", "wg\u00e9"):
+            with self.subTest(name=name):
+                self.assertEqual(inventory.parse_peers(f"{name}\t{KEY_A}\n"), [KEY_A])
+                self.assertEqual(inventory.parse_public_keys(f"{name}\t{KEY_A}\n"), [KEY_A])
+                self.assertEqual(inventory.parse_endpoints(f"{name}\t{KEY_A}\t192.0.2.7:9\n"), ["192.0.2.7"])
+        for name in ("", ".", "..", "a" * 16, "wg 1", "wg/1", "wg:1", "wg\u00a01"):
+            with self.subTest(refused=name):
+                with self.assertRaises(inventory.InventoryError):
+                    inventory.parse_peers(f"{name}\t{KEY_A}\n")
+
+    def test_a_machine_with_an_undeclared_interface_of_an_unusual_name_can_pass(self):
+        with support.tmpdir() as d:
+            m = Machine(
+                Path(d),
+                peers=f"wg-a\t{KEY_A}\nwg+x\t{KEY_B}\n",
+                **{"public-key": f"wg-a\t{KEY_C}\nwg+x\t(none)\n", "endpoints": "", "allowed-ips": ""},
+            )
+            line = m.line()
+            self.assertEqual(tokens(line)["result"], "pass", line)
+            self.assertNotIn("wg+x", line)  # the name is never written out
 
     def test_every_spelling_of_an_address_is_searched(self):
         self.assertIn("2001:0db8:0000:0000:0000:0000:0000:0005", inventory.spellings(V6))
@@ -128,7 +151,9 @@ def schema_string_fields(schema):
             return "label" if node["$ref"] == "#/$defs/label" else kind_of(defs[node["$ref"].split("/")[-1]])
         if "enum" in node or "const" in node:
             return "other" if all(isinstance(v, str) for v in node.get("enum", [node.get("const")])) else None
-        return "other" if node.get("type") == "string" else None
+        types = node.get("type")
+        types = types if isinstance(types, list) else [types]
+        return "other" if "string" in types else None
 
     def walk(node, path):
         node = defs[node["$ref"].split("/")[-1]] if "$ref" in node and kind_of(node) is None else node
@@ -136,11 +161,15 @@ def schema_string_fields(schema):
         if kind is not None:
             out.append((path, kind))
             return
-        for sub in node.get("allOf", []) + node.get("anyOf", []) + node.get("oneOf", []):
-            walk(sub, path)
+        for key in ("allOf", "anyOf", "oneOf"):
+            for sub in node.get(key, []):
+                walk(sub, path)
+        for key in ("if", "then", "else"):  # the published schema already uses these
+            if key in node:
+                walk(node[key], path)
         for key, value in node.get("properties", {}).items():
             walk(value, (*path, key))
-        if "items" in node:
+        if isinstance(node.get("items"), dict):
             walk(node["items"], (*path, "*"))
 
     walk(schema, ())
@@ -353,6 +382,38 @@ class Check(unittest.TestCase):
             {p: EXEMPT[p] for p in exempt if p in EXEMPT}.keys(), exempt, "a field of the schema is not classified"
         )
 
+    def test_the_schema_walk_sees_a_free_text_field_however_it_is_written(self):
+        schema = json.loads((support.ROOT / "schema" / "fleet-status-v1.schema.json").read_text())
+        host = schema["properties"]["tern"]["properties"]["hosts"]["items"]
+        shapes = {
+            "ref": {"$ref": "#/$defs/label"},
+            "plain string": {"type": "string"},
+            "type as a list": {"type": ["string"]},
+            "nullable list, null first": {"type": ["null", "string"], "pattern": "^[a-z]+$"},
+            "nullable list, null last": {"type": ["string", "null"], "pattern": "^[a-z]+$"},
+            "own pattern": {"type": "string", "pattern": "^x+$"},
+            "oneOf null or label": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/label"}]},
+            "anyOf": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "array of labels": {"type": "array", "items": {"$ref": "#/$defs/label"}},
+            "object with a label": {"type": "object", "properties": {"inner": {"$ref": "#/$defs/label"}}},
+            "under then": None,
+            "under else": None,
+            "under if": None,
+        }
+        before = {path for path, _ in schema_string_fields(schema)}
+        for name, shape in shapes.items():
+            with self.subTest(name):
+                copy = json.loads(json.dumps(schema))
+                target = copy["properties"]["tern"]["properties"]["hosts"]["items"]
+                if name.startswith("under "):
+                    branch = name.split()[1]
+                    target[branch] = {"properties": {"added": {"$ref": "#/$defs/label"}}}
+                else:
+                    target["properties"]["added"] = shape
+                added = {path for path, _ in schema_string_fields(copy)} - before
+                self.assertTrue(any(path[:4] == ("tern", "hosts", "*", "added") for path in added), (name, added))
+        del host
+
     def test_every_label_value_of_a_published_fixture_is_among_the_searched_values(self):
         schema = json.loads((support.ROOT / "schema" / "fleet-status-v1.schema.json").read_text())
         for name in ("full-names", "at-limits-services-and-tern", "stale-sections"):
@@ -411,10 +472,29 @@ class Check(unittest.TestCase):
             self.assertEqual(leakcheck.run(str(Path(d) / "c.json"), out.append), 1)
             self.assertEqual(tokens(out[0])["error"], "config")
 
+    def test_the_snapshot_is_removed_once_read_whatever_the_verdict(self):
+        # the unit keeps its runtime directory, so the program removes the snapshot itself
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.line()
+            self.assertFalse(m.snapshot.exists(), "pass")
+            m.snapshot.write_text(snapshot_with("192.0.2.7"))
+            leakcheck.run(str(m.root / "leak.json"), lambda _: None)
+            self.assertFalse(m.snapshot.exists(), "fail")
+            m.snapshot.write_text(snapshot_with("calm"))
+            (m.root / "wg.json").write_text(json.dumps({**m.wg, "fail": "peers"}))
+            leakcheck.run(str(m.root / "leak.json"), lambda _: None)
+            self.assertFalse(m.snapshot.exists(), "error")
+            m.snapshot.write_text(snapshot_with("calm"))
+            with unittest.mock.patch.object(leakcheck, "check", side_effect=RuntimeError("x")):
+                leakcheck.run(str(m.root / "leak.json"), lambda _: None)
+            self.assertFalse(m.snapshot.exists(), "exception")
+
     def test_exit_status_follows_the_verdict(self):
         with support.tmpdir() as d:
             m = Machine(Path(d))
             m.line()
+            m.snapshot.write_text(snapshot_with("calm"))  # the check removes the snapshot it has read
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 0)
             m.snapshot.write_text(snapshot_with("192.0.2.7"))
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 1)
@@ -431,40 +511,77 @@ for moment, message in rows.get(unit, []):
     print(json.dumps({{"MESSAGE": message, "__REALTIME_TIMESTAMP": str(moment)}}))
 """
 
+FAKE_SYSTEMCTL = """#!{python}
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+states = json.load(open(os.path.join(here, "states.json")))
+unit = sys.argv[-1]
+if "--timestamp=unix" not in sys.argv or states.get("fail"):
+    sys.exit(1)
+state = states[unit]
+for key in ("ActiveState", "Result", "InactiveExitTimestamp", "InactiveEnterTimestamp"):
+    print(key + "=" + state.get(key, ""))
+"""
+
+BASE = 1_900_000_000  # seconds since the epoch: the latest sender run starts here
+MAX_AGE = 300
+
+
+def run_state(start=None, end=None, result="success", active="inactive"):
+    """What `systemctl show --timestamp=unix` says of a unit's latest run (times in seconds since the epoch)."""
+    return {
+        "ActiveState": active,
+        "Result": result,
+        "InactiveExitTimestamp": f"@{start}" if start else "",
+        "InactiveEnterTimestamp": f"@{end}" if end else "",
+    }
+
 
 class Command(unittest.TestCase):
     SENDER = (
-        "fleet-status-rehearsal v1 verdict=pass schema=valid signature=verified size=900 wireguard=ok services=ok tern=ok "
-        "interfaces=1 peers=2 hosts=2 sessions=3 units=4 userunits=1 userunits.read=1 errors=0"
+        "fleet-status-rehearsal v1 verdict=pass schema=valid signature=verified size=900 wireguard=ok services=ok "
+        "tern=ok interfaces=1 peers=2 hosts=2 sessions=3 units=4 userunits=1 userunits.read=1 errors=0"
     )
     LEAK = rehearsal.leak_line(result="pass", snapshot="present", error="none", checked={"keys": 3}, found={})
 
-    def run_command(self, rows: dict, declared: bool = True):
+    def run_command(self, rows: dict, states: dict | None = None, declared: bool = True, now: float = BASE + 20):
         with support.tmpdir() as d:
             root = Path(d)
-            script = root / "journalctl"
-            script.write_text(FAKE_JOURNALCTL.format(python=sys.executable))
-            script.chmod(0o755)
+            for name, template in (("journalctl", FAKE_JOURNALCTL), ("systemctl", FAKE_SYSTEMCTL)):
+                script = root / name
+                script.write_text(template.format(python=sys.executable))
+                script.chmod(0o755)
             (root / "journal.json").write_text(json.dumps(rows))
+            (root / "states.json").write_text(json.dumps(states if states is not None else self.states()))
             config = support.write_json(
                 root / "result.json",
                 {
-                    "journalctl": str(script),
+                    "journalctl": str(root / "journalctl"),
+                    "systemctl": str(root / "systemctl"),
                     "senderUnit": "send.service",
                     "leakUnit": "leak.service",
                     "userUnitsDeclared": declared,
+                    "maxAgeS": MAX_AGE,
                 },
             )
             out = io.StringIO()
-            return result.run(str(config), out), out.getvalue()
+            return result.run(str(config), out, now=lambda: now), out.getvalue()
+
+    def states(self, sender=None, leak=None):
+        return {
+            "send.service": sender or run_state(BASE, BASE + 3),
+            "leak.service": leak or run_state(BASE + 6, BASE + 8),
+        }
 
     def rows(self, sender=SENDER, leak=LEAK, gap=5_000_000):
-        return {"send.service": [[1_000_000_000, sender]], "leak.service": [[1_000_000_000 + gap, leak]]}
+        line = BASE * 1_000_000 + 2_000_000  # two seconds after the sender's latest start
+        return {"send.service": [[line, sender]], "leak.service": [[line + gap, leak]]}
 
-    def test_a_passing_rehearsal_exits_zero_in_plain_words(self):
+    def test_a_passing_rehearsal_exits_zero_in_plain_words_and_says_for_which_run(self):
         code, text = self.run_command(self.rows())
         self.assertEqual(code, 0, text)
         self.assertIn("PASSED", text)
+        self.assertIn("latest run", text)
 
     def test_a_failing_rehearsal_exits_one_and_says_what(self):
         code, text = self.run_command(self.rows(sender=self.SENDER.replace("tern=ok", "tern=error")))
@@ -475,15 +592,93 @@ class Command(unittest.TestCase):
         leak = rehearsal.leak_line(
             result="fail", snapshot="present", error="none", checked={"keys": 3}, found={"keys": 1}
         )
-        code, text = self.run_command(self.rows(leak=leak))
+        states = self.states(leak=run_state(BASE + 6, BASE + 8, result="exit-code"))  # a leak is exit status 1
+        code, text = self.run_command(self.rows(leak=leak), states)
         self.assertEqual(code, 1)
         self.assertIn("found 1 keys", text)
+
+    def test_a_later_failed_start_is_not_passed_whatever_an_older_line_says(self):
+        states = self.states(sender=run_state(BASE + 100, BASE + 101, result="exit-code"))
+        code, text = self.run_command(self.rows(), states, now=BASE + 110)
+        self.assertEqual(code, 1)
+        self.assertIn("did not succeed (result exit-code)", text)
+        self.assertNotIn("rehearsal: PASSED", text)
+
+    def test_a_later_timed_out_start_is_not_passed(self):
+        states = self.states(sender=run_state(BASE + 100, BASE + 130, result="timeout"))
+        code, text = self.run_command(self.rows(), states, now=BASE + 140)
+        self.assertEqual(code, 1)
+        self.assertIn("did not succeed (result timeout)", text)
+
+    def test_an_old_line_with_nothing_since_is_not_passed(self):
+        for days in (1, 30):
+            with self.subTest(days=days):
+                code, text = self.run_command(self.rows(), now=BASE + days * 86_400)
+                self.assertEqual(code, 1)
+                self.assertIn(f"older than {MAX_AGE} s", text)
+
+    def test_a_line_just_inside_the_bound_counts_and_one_just_outside_does_not(self):
+        line_s = BASE + 2
+        self.assertEqual(self.run_command(self.rows(), now=line_s + MAX_AGE)[0], 0)
+        self.assertEqual(self.run_command(self.rows(), now=line_s + MAX_AGE + 1)[0], 1)
+
+    def test_a_pass_followed_by_a_run_that_wrote_no_line_is_not_passed(self):
+        states = self.states(sender=run_state(BASE + 100, BASE + 101))  # started later, ended normally, no new line
+        code, text = self.run_command(self.rows(), states, now=BASE + 110)
+        self.assertEqual(code, 1)
+        self.assertIn("no rehearsal line is newer", text)
+
+    def test_a_run_in_progress_or_one_that_never_happened_is_not_passed(self):
+        code, text = self.run_command(self.rows(), self.states(sender=run_state(BASE, None, active="activating")))
+        self.assertEqual(code, 1)
+        self.assertIn("in progress", text)
+        code, text = self.run_command(self.rows(), self.states(sender=run_state()))
+        self.assertEqual(code, 1)
+        self.assertIn("has not run since the machine started", text)
+
+    def test_a_leak_check_that_did_not_run_after_the_latest_sender_run_has_not_reported(self):
+        # the sender ran again at BASE + 100 and wrote its line; the leak check's last run and line are older
+        line = (BASE + 102) * 1_000_000
+        rows = {"send.service": [[line, self.SENDER]], "leak.service": [[line - 95_000_000, self.LEAK]]}
+        states = self.states(sender=run_state(BASE + 100, BASE + 103))
+        code, text = self.run_command(rows, states, now=BASE + 110)
+        self.assertEqual(code, 1)
+        self.assertIn("the leak check has not reported", text)
+        self.assertNotIn("rehearsal: PASSED", text)
+
+    def test_a_leak_check_whose_latest_start_precedes_the_latest_sender_start_has_not_reported(self):
+        # a line inside the window of the sender's line, but written by a leak check run that began before the latest
+        # sender run: it is not the answer to that run
+        line = (BASE + 102) * 1_000_000
+        rows = {"send.service": [[line, self.SENDER]], "leak.service": [[line + 8_000_000, self.LEAK]]}
+        states = self.states(sender=run_state(BASE + 100, BASE + 103), leak=run_state(BASE + 50, BASE + 52))
+        code, text = self.run_command(rows, states, now=BASE + 115)
+        self.assertEqual(code, 1)
+        self.assertIn("the leak check has not reported", text)
+
+    def test_a_leak_check_that_ended_abnormally_or_is_running_is_not_passed(self):
+        for leak, expected in (
+            (run_state(BASE + 6, BASE + 40, result="timeout"), "did not end normally (result timeout)"),
+            (run_state(BASE + 6, BASE + 8, result="signal"), "did not end normally (result signal)"),
+            (run_state(BASE + 6, None, active="activating"), "still running"),
+        ):
+            with self.subTest(expected):
+                code, text = self.run_command(self.rows(), self.states(leak=leak))
+                self.assertEqual(code, 1)
+                self.assertIn(expected, text)
+                self.assertIn("has not reported", text)
+
+    def test_a_leak_line_older_than_its_own_latest_start_is_no_evidence(self):
+        states = self.states(leak=run_state(BASE + 12, BASE + 13))  # started after the line was written
+        code, text = self.run_command(self.rows(), states)
+        self.assertEqual(code, 1)
+        self.assertIn("has not reported", text)
 
     def test_the_newest_sender_line_counts_and_old_lines_do_not(self):
         rows = self.rows()
         rows["send.service"].insert(0, [1, self.SENDER.replace("verdict=pass", "verdict=fail")])
         self.assertEqual(self.run_command(rows)[0], 0)
-        rows["send.service"].append([1_000_000_000 + 60_000_000, self.SENDER.replace("tern=ok", "tern=error")])
+        rows["send.service"].append([BASE * 1_000_000 + 12_000_000, self.SENDER.replace("tern=ok", "tern=error")])
         code, text = self.run_command(rows)
         self.assertEqual(code, 1)
         self.assertIn("the leak check has not reported", text)
@@ -498,7 +693,10 @@ class Command(unittest.TestCase):
     def test_other_journal_text_is_ignored(self):
         rows = self.rows()
         rows["send.service"].append(
-            [1_000_000_001, "evt=fleet.collector.terminal stage=collect reason=timeout section=wireguard"]
+            [
+                BASE * 1_000_000 + 2_000_001,
+                "evt=fleet.collector.terminal stage=collect reason=timeout section=wireguard",
+            ]
         )
         self.assertEqual(self.run_command(rows)[0], 0)
 
@@ -508,7 +706,10 @@ class Command(unittest.TestCase):
         self.assertIn("has not reported", text)
         code, text = self.run_command({"fail": True})
         self.assertEqual(code, 2)
-        self.assertIn("journal could not be read", text)
+        self.assertIn("could not be read", text)
+        code, text = self.run_command(self.rows(), {"fail": True})
+        self.assertEqual(code, 2)
+        self.assertIn("service manager could not be read", text)
 
     def test_user_units_not_read_fail_only_when_declared(self):
         sender = self.SENDER.replace("userunits.read=1", "userunits.read=0")
@@ -516,8 +717,15 @@ class Command(unittest.TestCase):
         sender = sender.replace("userunits=1", "userunits=0")
         self.assertEqual(self.run_command(self.rows(sender=sender), declared=False)[0], 0)
 
+    def test_hostile_manager_output_is_never_written_out(self):
+        states = self.states(sender=run_state(BASE, BASE + 3, result="x\x1b[31m-evil"))
+        code, text = self.run_command(self.rows(), states)
+        self.assertEqual(code, 1)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("result unknown", text)
+
     def test_it_writes_nothing(self):
-        # the program opens no file for writing: its only effects are the journal read and the text it prints
+        # the program opens no file for writing: its only effects are two reads and the text it prints
         src = (support.ROOT / "src" / "fleet_reporter" / "result.py").read_text()
         for forbidden in ("open(", "write_text", "unlink", "os.remove", "shutil"):
             self.assertNotIn(forbidden, src)

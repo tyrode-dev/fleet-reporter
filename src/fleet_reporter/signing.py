@@ -27,7 +27,9 @@ def signed_bytes(audience: str, key_id: str, timestamp: int, body: bytes) -> byt
     return f"{FORMAT}\n{audience}\n{key_id}\n{timestamp}\n".encode() + body
 
 
-async def sign(openssl: str, key_file: str, message: bytes, *, timeout_s: float = 5) -> bytes:
+async def sign(
+    openssl: str, key_file: str, message: bytes, *, timeout_s: float = 5, directory: str | None = None
+) -> bytes:
     """Ed25519 signature (64 bytes) of `message`. Raises `SignError` with `key-missing` or `key-invalid`."""
     try:
         with open(key_file, "rb") as handle:
@@ -35,7 +37,7 @@ async def sign(openssl: str, key_file: str, message: bytes, *, timeout_s: float 
                 raise SignError("key-missing")
     except OSError:
         raise SignError("key-missing") from None
-    fd, path = tempfile.mkstemp(prefix="message-")
+    fd, path = tempfile.mkstemp(prefix="message-", dir=directory)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(message)
