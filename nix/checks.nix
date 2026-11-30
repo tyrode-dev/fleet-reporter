@@ -36,6 +36,8 @@ let
       "test_collectors.py"
       "test_fragments.py"
       "test_labels.py"
+      "test_leakcheck.py"
+      "test_rehearsal.py"
       "test_sender.py"
     ];
     hardening = [ "test_hardening.py" ];
@@ -139,4 +141,14 @@ in
     ruff check .
     nixfmt --check $(find . -name '*.nix')
   '';
+}
+
+# The virtual-machine test of rehearsal mode is not built here (it needs a machine that can run virtual machines);
+# this only evaluates it, so an error in it is found by `nix flake check` everywhere.
+// pkgs.lib.optionalAttrs (self.packages.${pkgs.stdenv.hostPlatform.system} ? rehearsal-vm-test) {
+  vm-test-evaluates = pkgs.runCommand "fleet-reporter-check-vm-test-evaluates" {
+    drv =
+      builtins.unsafeDiscardStringContext
+        self.packages.${pkgs.stdenv.hostPlatform.system}.rehearsal-vm-test.drvPath;
+  } "echo \"$drv\" > $out";
 }

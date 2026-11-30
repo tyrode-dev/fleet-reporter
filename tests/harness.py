@@ -69,6 +69,8 @@ class Machine:
         self.host = "machine-1"
         self.key_id = "collector-1"
         self.now = 1_893_553_445.0  # 2030-01-02T03:04:05Z
+        self.rehearsal = False
+        self.runtime = root / "runtime"
 
     # --- inputs ---------------------------------------------------------------------------
     def set_systemctl(self, units: dict[str, dict[str, Any]], **mode: Any) -> None:
@@ -86,6 +88,8 @@ class Machine:
         return path
 
     def config(self) -> SenderConfig:
+        if self.rehearsal:
+            self.runtime.mkdir(mode=0o700, exist_ok=True)
         path = support.write_json(
             self.root / "sender.json",
             {
@@ -104,6 +108,8 @@ class Machine:
                 "systemctl": str(self.systemctl),
                 "openssl": support.OPENSSL,
                 "curl": support.CURL,
+                "rehearsal": self.rehearsal,
+                "runtimeDirectory": str(self.runtime) if self.rehearsal else None,
             },
         )
         return SenderConfig.load(str(path))

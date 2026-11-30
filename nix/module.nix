@@ -4,7 +4,7 @@
 #   [spike]  recorded as working in the transient-unit experiment on the real machine (specification, section 4)
 #   [spec]   the design of the specification (section 6); not exercised on a real machine yet
 #   [test]   exercised by this repository's checks (tests/test_hardening.py)
-#   [owner]  waits for the owner's run against the real Tern binary (README, "Waiting for the owner")
+#   [owner]  waits for the real machine (README, "Rehearsal on the real machine")
 {
   config,
   lib,
@@ -36,6 +36,12 @@ let
     in
     if ids == [ ] then null else lib.head ids;
 
+  # In rehearsal nothing is sent and the key is a throwaway one made by the sender in its runtime directory.
+  rehearsing = cfg.rehearsal;
+  rehearsalDirectory = "fleet-status-rehearsal"; # under /run: the sender's runtime directory, shared with the leak check
+  rehearsalPath = "/run/${rehearsalDirectory}";
+  leakService = "fleet-status-leak-check.service";
+
   # The directory that holds the signing key: masked from the sender, which receives the key as a credential.
   keyDir = builtins.dirOf cfg.signingKeyFile;
   # The first two components of the key's path (`/run/secrets/fleet/key` is under `/run/secrets`), and the
@@ -45,11 +51,15 @@ let
     + lib.concatStringsSep "/" (
       lib.take 2 (lib.splitString "/" (lib.removePrefix "/" cfg.signingKeyFile))
     );
-  maskedPaths = lib.unique [
-    keyDir
-    keyTop
-    "/run/secrets"
-  ];
+  maskedPaths =
+    if cfg.signingKeyFile == null then
+      [ "/run/secrets" ]
+    else
+      lib.unique [
+        keyDir
+        keyTop
+        "/run/secrets"
+      ];
 
   # The id a unit gets in the snapshot: its name without `.service`, normalised to the label set and cut to 48.
   emittedId =
@@ -95,7 +105,44 @@ let
     inherit systemctl;
     openssl = "${pkgs.openssl.bin}/bin/openssl";
     curl = "${pkgs.curl.bin}/bin/curl";
+    rehearsal = rehearsing;
+    runtimeDirectory = if rehearsing then rehearsalPath else null;
   };
+
+  # What the leak check is told: names and ranges the module itself knows must never appear in a snapshot. The
+  # tunnel's own keys, endpoints and allowed addresses are read by the unit from the tunnel at run time.
+  homeOf = user: (config.users.users.${user} or { }).home or null;
+  endpointHost =
+    let
+      m =
+        if cfg.endpoint == null then
+          null
+        else
+          builtins.match "https://([A-Za-z0-9.-]+)(:[0-9]+)?/.*" cfg.endpoint;
+    in
+    if m == null then [ ] else [ (lib.head m) ];
+  leakConfig = config' "leak-check" {
+    wg = "${pkgs.wireguard-tools}/bin/wg";
+    snapshot = "${rehearsalPath}/snapshot.json";
+    keys = lib.unique (lib.concatMap lib.attrNames (lib.attrValues cfg.peerTable.wireguard));
+    addresses = lib.attrNames cfg.peerTable.overlay;
+    endpointHosts = endpointHost;
+    accounts = lib.unique (lib.mapAttrsToList (_: h: h.user) cfg.ternHosts);
+    homes = lib.unique (
+      lib.filter (h: h != null && h != "/var/empty" && h != "/") (
+        lib.mapAttrsToList (_: h: homeOf h.user) cfg.ternHosts
+      )
+    );
+  };
+  resultConfig = config' "rehearsal-result" {
+    journalctl = "${config.systemd.package}/bin/journalctl";
+    senderUnit = "fleet-status-send.service";
+    leakUnit = leakService;
+    userUnitsDeclared = cfg.userUnits != [ ];
+  };
+  resultCommand = pkgs.writeShellScriptBin "fleet-status-rehearsal-result" ''
+    exec ${python} -B -s -E ${main} rehearsal-result ${resultConfig}
+  '';
 
   wireguardConfig = config' "wireguard" {
     wg = "${pkgs.wireguard-tools}/bin/wg";
@@ -188,48 +235,116 @@ let
           IPAddressDeny = "any";
           RestrictAddressFamilies = [ "AF_UNIX" ];
           # [spec] the Tern binary of a host may live under the home profile, which must stay readable.
-          ProtectHome = if host.readsHome then "read-only" else true;
+          # [test] A collector that reads user units needs its own account's runtime directory (the user manager's
+          # socket), which ProtectHome=true hides. It keeps the home directories hidden (an empty tmpfs) and gets
+          # that one directory, read-only; `readsHome` keeps its meaning (all of /home, read-only).
+          ProtectHome =
+            if host.readsHome then
+              "read-only"
+            else if host.readsUserUnits then
+              "tmpfs"
+            else
+              true;
+        }
+        // lib.optionalAttrs (host.readsUserUnits && !host.readsHome) {
+          # The leading `-` ignores a directory that does not exist yet (the user manager of an account that has not logged
+          # in, early in boot): the unit still starts, and its user units are reported `unknown`, not the whole host lost.
+          BindReadOnlyPaths = [ "-${host.environment.XDG_RUNTIME_DIR}" ];
         };
     };
 
+  # What differs between normal operation and rehearsal is only here: the credential and the network.
+  senderCredential = {
+    LoadCredential = "signing-key:${cfg.signingKeyFile}"; # [spec] the key reaches the unit as a credential only
+    # [owner] An empty default of the same credential: when the key file is missing the manager can still start the
+    # unit, the sender sees an empty credential and reports `sign/key-missing`, and it never signs with a fallback
+    # (an empty file is refused). LoadCredential takes priority over SetCredential (systemd.exec). Confirmed by the
+    # by-hand run of this unit with a missing key (README, "Rehearsal on the real machine").
+    SetCredential = "signing-key:";
+  };
+  senderNetwork = {
+    # [spec] No AF_NETLINK: the sender holds no capability and has no business with interfaces. [owner] Name
+    # resolution of the real endpoint under this filter is exercised by the first normal run (README, "Rehearsal on the real machine").
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_INET6"
+      "AF_UNIX" # the system bus, for systemctl show
+    ];
+    # [spec] the sender cannot reach link-local addresses nor the overlay networks; [owner] ranges are the machine's.
+    IPAddressDeny = [
+      "link-local"
+      "multicast"
+    ]
+    ++ cfg.denyAddresses;
+  };
+  # [test] In rehearsal sending is impossible, not skipped: no address family but the local socket of the system bus,
+  # and no address at all.
+  senderNoNetwork = {
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    IPAddressDeny = "any";
+    # The snapshot is kept here, mode 0600, for the leak check; the key of the run is made here and deleted at once.
+    RuntimeDirectory = rehearsalDirectory;
+    RuntimeDirectoryMode = "0700";
+    RuntimeDirectoryPreserve = "yes"; # the leak check removes it when it has read the snapshot
+  };
+
   sendService = hardeningFor // {
-    description = "Fleet status: assemble, sign and send the snapshot";
+    description =
+      if rehearsing then
+        "Fleet status: assemble, sign and verify the snapshot (rehearsal: nothing is sent)"
+      else
+        "Fleet status: assemble, sign and send the snapshot";
     after = [
-      "network-online.target"
       "systemd-tmpfiles-setup.service"
     ]
+    ++ lib.optional (!rehearsing) "network-online.target"
     ++ collectorUnits;
-    wants = [ "network-online.target" ] ++ collectorUnits;
+    wants = lib.optional (!rehearsing) "network-online.target" ++ collectorUnits;
+    # The leak check runs after the sender, whatever its verdict.
+    onSuccess = lib.optional rehearsing leakService;
+    onFailure = lib.optional rehearsing leakService;
+    serviceConfig =
+      common
+      // {
+        ExecStart = "${python} -B -s -E ${main} send ${senderConfig}";
+        # [spike] a dynamic user with no capability could reach an HTTPS endpoint and read unit states.
+        DynamicUser = true;
+        SupplementaryGroups = [ group ]; # [spike] only with the directory's group can the fragments be read
+        # [spec] The directory that holds the key, the top of the tree it sits in, and the conventional secrets
+        # directory are not visible to the sender; only the credential the manager hands over is. The leading `-`
+        # ignores a path that does not exist, so an absent directory cannot fail namespace setup before the program
+        # reports a missing key. [owner] Confirmed by the owner's run (README, "Rehearsal on the real machine").
+        InaccessiblePaths = map (p: "-${p}") maskedPaths;
+        ProtectHome = true; # [spec]
+      }
+      // (if rehearsing then senderNoNetwork else senderCredential // senderNetwork);
+  };
+
+  # [test] The leak check of a rehearsal: root, no network, no capability but the one that reads the tunnel's state,
+  # no write access outside its runtime directory, and nothing it does not need.
+  leakCheckService = hardeningFor // {
+    description = "Fleet status: search the rehearsal snapshot for what must never appear";
+    after = [ "fleet-status-send.service" ];
     serviceConfig = common // {
-      ExecStart = "${python} -B -s -E ${main} send ${senderConfig}";
-      # [spike] a dynamic user with no capability could reach an HTTPS endpoint and read unit states.
-      DynamicUser = true;
-      SupplementaryGroups = [ group ]; # [spike] only with the directory's group can the fragments be read
-      LoadCredential = "signing-key:${cfg.signingKeyFile}"; # [spec] the key reaches the unit as a credential only
-      # [owner] An empty default of the same credential: when the key file is missing the manager can still start the
-      # unit, the sender sees an empty credential and reports `sign/key-missing`, and it never signs with a fallback
-      # (an empty file is refused). LoadCredential takes priority over SetCredential (systemd.exec). Confirmed by the
-      # by-hand run of this unit with a missing key (README, "Waiting for the owner").
-      SetCredential = "signing-key:";
-      # [spec] The directory that holds the key, the top of the tree it sits in, and the conventional secrets
-      # directory are not visible to the sender; only the credential the manager hands over is. The leading `-`
-      # ignores a path that does not exist, so an absent directory cannot fail namespace setup before the program
-      # reports a missing key. [owner] Confirmed by the owner's run (README, "Waiting for the owner").
-      InaccessiblePaths = map (p: "-${p}") maskedPaths;
-      # [spec] No AF_NETLINK: the sender holds no capability and has no business with interfaces. [owner] Name
-      # resolution of the real endpoint under this filter is exercised by the by-hand run of this unit (README, "Waiting for the owner").
+      ExecStart = "${python} -B -s -E ${main} leak-check ${leakConfig}";
+      RuntimeDirectory = rehearsalDirectory;
+      RuntimeDirectoryMode = "0700";
+      RuntimeDirectoryPreserve = "no"; # the snapshot goes when the check has read it
+      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ]; # `wg show` of the tunnel
+      IPAddressDeny = "any";
       RestrictAddressFamilies = [
-        "AF_INET"
-        "AF_INET6"
-        "AF_UNIX" # the system bus, for systemctl show
+        "AF_NETLINK"
+        "AF_UNIX"
       ];
-      # [spec] the sender cannot reach link-local addresses nor the overlay networks; [owner] ranges are the machine's.
-      IPAddressDeny = [
-        "link-local"
-        "multicast"
-      ]
-      ++ cfg.denyAddresses;
-      ProtectHome = true; # [spec]
+      ProtectHome = true;
+      PrivateDevices = true;
+      ProtectProc = "invisible";
+      ProcSubset = "pid";
+      InaccessiblePaths = [
+        "-/run/secrets"
+        "-/run/user"
+        "-${fragmentDir}"
+      ];
     };
   };
 
@@ -410,6 +525,21 @@ in
       };
     };
 
+    rehearsal = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Rehearsal: the units of normal operation (same accounts, same sandboxes, same timer) collect and assemble
+        on the real machine, but nothing is sent. The sender then has no network at all, `endpoint`, `keyId` and
+        `signingKeyFile` may be unset, and the snapshot is signed with a throwaway key the sender makes in its
+        private runtime directory (never written elsewhere, never logged). The sender validates the snapshot,
+        signs it, verifies its own signature and writes one journal line of fixed codes and counts; a second
+        unit, run after it as root, searches the snapshot for what must never appear. The command
+        `fleet-status-rehearsal-result` prints the verdict. Turn it off, and set the endpoint and the key, for
+        normal operation.
+      '';
+    };
+
     denyAddresses = mkOption {
       type = types.listOf types.str;
       default = [ ];
@@ -428,24 +558,30 @@ in
       [
         {
           assertion =
-            cfg.endpoint != null
-            && builtins.match "https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^?#[:space:]@]*" cfg.endpoint != null;
+            (rehearsing && cfg.endpoint == null)
+            || (
+              cfg.endpoint != null
+              && builtins.match "https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^?#[:space:]@]*" cfg.endpoint != null
+            );
           message = "services.fleet-status.endpoint must be set to an https URL with a path, without query, fragment or credentials.";
         }
         {
-          assertion = cfg.host != null && cfg.keyId != null;
-          message = "services.fleet-status.host and services.fleet-status.keyId must be set: no default names a real machine.";
+          assertion = cfg.host != null && (cfg.keyId != null || rehearsing);
+          message = "services.fleet-status.host and services.fleet-status.keyId must be set (the key id only in rehearsal may stay unset): no default names a real machine.";
         }
         {
           assertion =
-            cfg.signingKeyFile != null
-            && !(builtins.hasContext cfg.signingKeyFile)
-            && builtins.match "(/[A-Za-z0-9._@:+-]+)+" cfg.signingKeyFile != null
-            && lib.all (s: s != "." && s != "..") (lib.splitString "/" cfg.signingKeyFile)
-            && cfg.signingKeyFile != builtins.storeDir
-            && !(lib.hasPrefix "${builtins.storeDir}/" cfg.signingKeyFile)
-            && builtins.match "/[^/]+/[^/]+(/.*)?" keyDir != null
-            && !(lib.any (p: keyDir == p || lib.hasPrefix "${p}/" keyDir) keyDirsTheSenderNeeds);
+            (rehearsing && cfg.signingKeyFile == null)
+            || (
+              cfg.signingKeyFile != null
+              && !(builtins.hasContext cfg.signingKeyFile)
+              && builtins.match "(/[A-Za-z0-9._@:+-]+)+" cfg.signingKeyFile != null
+              && lib.all (s: s != "." && s != "..") (lib.splitString "/" cfg.signingKeyFile)
+              && cfg.signingKeyFile != builtins.storeDir
+              && !(lib.hasPrefix "${builtins.storeDir}/" cfg.signingKeyFile)
+              && builtins.match "/[^/]+/[^/]+(/.*)?" keyDir != null
+              && !(lib.any (p: keyDir == p || lib.hasPrefix "${p}/" keyDir) keyDirsTheSenderNeeds)
+            );
           message = "services.fleet-status.signingKeyFile must be a canonical absolute path given as a plain string, outside the Nix store, in a directory at least two levels deep that is not one the sender needs (it is read at run time, never copied, and its directory is hidden from the sender).";
         }
         {
@@ -503,6 +639,14 @@ in
         {
           assertion = lib.all (
             h:
+            !h.readsUserUnits
+            || builtins.match "/run/user/[0-9]{1,10}" (h.environment.XDG_RUNTIME_DIR or "") != null
+          ) (lib.attrValues cfg.ternHosts);
+          message = "services.fleet-status.ternHosts: a host with readsUserUnits needs environment.XDG_RUNTIME_DIR set to its account's runtime directory (/run/user/<uid>), the only directory its unit sees besides the system's.";
+        }
+        {
+          assertion = lib.all (
+            h:
             builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,31}" h.user != null
             && h.user != "root"
             && (config.users.users.${h.user}.uid or null) != 0
@@ -517,10 +661,14 @@ in
     # files in it but systemd, which opens each collector's output before dropping privileges.
     systemd.tmpfiles.rules = [ "d ${fragmentDir} 0750 root ${group} -" ];
 
+    # The command that reads the last rehearsal's verdict from the journal (read access to the journal is all it needs).
+    environment.systemPackages = lib.optional rehearsing resultCommand;
+
     systemd.services = {
       fleet-status-wireguard = wireguardService;
       fleet-status-send = sendService;
     }
+    // lib.optionalAttrs rehearsing { fleet-status-leak-check = leakCheckService; }
     // lib.mapAttrs' (
       id: host: lib.nameValuePair "fleet-status-tern-${id}" (ternService id host)
     ) cfg.ternHosts;

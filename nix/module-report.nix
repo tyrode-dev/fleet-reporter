@@ -82,17 +82,52 @@ let
   ];
   off = eval [ self.nixosModules.default ];
 
-  unitView = name: u: {
+  unitViewOf = system: name: u: {
     inherit name;
-    text = (unitFiles on)."${name}.service".text;
+    text = (unitFiles system)."${name}.service".text;
     inherit (u) restartIfChanged stopIfChanged wantedBy;
     wants = u.wants or [ ];
     after = u.after or [ ];
+    onSuccess = u.onSuccess or [ ];
+    onFailure = u.onFailure or [ ];
     environment = u.environment or { };
     serviceConfig = u.serviceConfig;
   };
+  unitView = unitViewOf on;
 
-  fleetUnits = lib.filterAttrs (n: _: lib.hasPrefix "fleet-status" n) on.config.systemd.services;
+  fleetUnitsOf =
+    system: lib.filterAttrs (n: _: lib.hasPrefix "fleet-status" n) system.config.systemd.services;
+  fleetUnits = fleetUnitsOf on;
+
+  # Rehearsal as it is meant to be started: nothing about the site or the key is set.
+  rehearsing = eval [
+    self.nixosModules.default
+    (lib.recursiveUpdate placeholder {
+      services.fleet-status = {
+        rehearsal = true;
+        endpoint = lib.mkForce null;
+        keyId = lib.mkForce null;
+        signingKeyFile = lib.mkForce null;
+      };
+    })
+  ];
+  # Rehearsal on a machine whose normal operation is already configured: the key is configured, not used.
+  rehearsingConfigured = eval ([ self.nixosModules.default ] ++ with' { rehearsal = true; });
+  rehearsalView = system: {
+    units = lib.mapAttrs (unitViewOf system) (fleetUnitsOf system);
+    timer = {
+      inherit (system.config.systemd.timers.fleet-status) timerConfig wantedBy;
+    };
+    failedAssertions = failed system;
+    commands = map (p: p.name) system.config.environment.systemPackages;
+    commandText = lib.concatMapStrings (
+      p:
+      if p.name == "fleet-status-rehearsal-result" then
+        builtins.readFile "${p}/bin/fleet-status-rehearsal-result"
+      else
+        ""
+    ) system.config.environment.systemPackages;
+  };
 
   unitFiles = system: system.config.systemd.units;
   names = system: lib.attrNames (unitFiles system);
@@ -165,6 +200,18 @@ in
     };
   };
   failedAssertions = failed on;
+  rehearsal = {
+    bare = rehearsalView rehearsing;
+    configured = rehearsalView rehearsingConfigured;
+    off = {
+      commands = map (p: p.name) on.config.environment.systemPackages;
+      units = lib.attrNames fleetUnits;
+    };
+  };
+  # A collector that only reads user units (no `readsHome`).
+  carrierWithoutHome =
+    (eval ([ self.nixosModules.default ] ++ with' { ternHosts.host-b.readsHome = lib.mkForce false; }))
+    .config.systemd.services.fleet-status-tern-host-b.serviceConfig;
   masks = {
     placeholder = on.config.systemd.services.fleet-status-send.serviceConfig.InaccessiblePaths;
     secretsKey =
@@ -194,6 +241,22 @@ in
     (bad "no-host" { host = lib.mkForce null; })
     (bad "no-key-id" { keyId = lib.mkForce null; })
     (bad "no-key-file" { signingKeyFile = lib.mkForce null; })
+    (bad "carrier-without-runtime-directory" { ternHosts.host-b.environment = lib.mkForce { }; })
+    (bad "carrier-with-another-runtime-directory" {
+      ternHosts.host-b.environment = lib.mkForce { XDG_RUNTIME_DIR = "/srv/example"; };
+    })
+    (bad "rehearsal-without-host" {
+      rehearsal = true;
+      host = lib.mkForce null;
+    })
+    (bad "rehearsal-with-a-bad-endpoint" {
+      rehearsal = true;
+      endpoint = "http://admin.example.test/x";
+    })
+    (bad "rehearsal-with-a-key-in-the-store" {
+      rehearsal = true;
+      signingKeyFile = "${pkgs.hello}/bin/hello";
+    })
     (bad "key-file-in-the-store" { signingKeyFile = "${pkgs.hello}/bin/hello"; })
     (bad "relative-key-file" { signingKeyFile = "key"; })
     (bad "key-file-with-dotdot" { signingKeyFile = "/run/keys/../keys/example"; })

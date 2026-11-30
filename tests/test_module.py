@@ -38,6 +38,7 @@ class Options(unittest.TestCase):
                     "ternHosts",
                     "peerTable",
                     "denyAddresses",
+                    "rehearsal",
                 ]
             ),
         )
@@ -310,6 +311,156 @@ class Footprint(unittest.TestCase):
                 "newPackages": 0,
             },
         )
+
+
+def config_of(view: dict, unit: str) -> dict:
+    text = view["units"][unit]["serviceConfig"]["ExecStart"]
+    return json.loads(Path(re.search(r"(/nix/store/\S+\.json)", text).group(1)).read_text(encoding="utf-8"))
+
+
+class Rehearsal(unittest.TestCase):
+    BARE = REPORT["rehearsal"]["bare"]
+    CONFIGURED = REPORT["rehearsal"]["configured"]
+    #: What differs between rehearsal and normal operation for the sender, and nothing else.
+    SENDER_DIFFERENCES = {
+        "LoadCredential", "SetCredential", "RestrictAddressFamilies", "IPAddressDeny",
+        "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve",
+        "ExecStart",
+    }  # fmt: skip
+
+    def test_it_needs_no_site_and_no_key(self):
+        self.assertEqual(self.BARE["failedAssertions"], [])
+        self.assertEqual(self.CONFIGURED["failedAssertions"], [])
+
+    def test_the_units_of_normal_operation_run_and_only_the_leak_check_is_added(self):
+        normal = set(UNITS)
+        self.assertEqual(set(self.BARE["units"]), normal | {"fleet-status-leak-check"})
+        self.assertNotIn("fleet-status-leak-check", REPORT["rehearsal"]["off"]["units"])
+
+    def test_collectors_and_timer_are_exactly_those_of_normal_operation(self):
+        for name in UNITS:
+            if name == "fleet-status-send":
+                continue
+            with self.subTest(name):
+                self.assertEqual(self.BARE["units"][name]["text"], UNITS[name]["text"])
+        self.assertEqual(self.BARE["timer"], REPORT["timer"])
+
+    def test_the_sender_differs_only_in_its_credential_and_its_network(self):
+        normal = UNITS["fleet-status-send"]["serviceConfig"]
+        for view in (self.BARE, self.CONFIGURED):
+            sc = view["units"]["fleet-status-send"]["serviceConfig"]
+            for key in set(normal) | set(sc):
+                if key in self.SENDER_DIFFERENCES or (view is self.BARE and key == "InaccessiblePaths"):
+                    continue
+                with self.subTest(key):
+                    self.assertEqual(sc.get(key), normal.get(key))
+
+    def test_sending_is_impossible_not_skipped(self):
+        for view in (self.BARE, self.CONFIGURED):
+            sc = view["units"]["fleet-status-send"]["serviceConfig"]
+            self.assertEqual(sc["IPAddressDeny"], "any")
+            self.assertEqual(as_list(sc["RestrictAddressFamilies"]), ["AF_UNIX"])
+            self.assertNotIn("IPAddressAllow", sc)
+            unit = view["units"]["fleet-status-send"]
+            self.assertNotIn("network-online.target", unit["wants"] + unit["after"])
+        self.assertTrue(config_of(self.BARE, "fleet-status-send")["rehearsal"])
+        self.assertFalse(exec_config("fleet-status-send")["rehearsal"])
+
+    def test_no_credential_is_handed_over_and_a_configured_key_is_not_used(self):
+        for view in (self.BARE, self.CONFIGURED):
+            sc = view["units"]["fleet-status-send"]["serviceConfig"]
+            self.assertNotIn("LoadCredential", sc)
+            self.assertNotIn("SetCredential", sc)
+            self.assertNotIn("example-signing-key", view["units"]["fleet-status-send"]["text"])
+        # the masks of the secrets directories stay, so the rehearsal shows the sender cannot read them
+        self.assertIn(
+            "-/run/secrets", as_list(self.BARE["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
+        )
+        self.assertEqual(
+            self.CONFIGURED["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"],
+            UNITS["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"],
+        )
+
+    def test_the_snapshot_lives_in_a_private_runtime_directory_and_the_leak_check_runs_after_the_sender(self):
+        sender = self.BARE["units"]["fleet-status-send"]
+        self.assertEqual(sender["serviceConfig"]["RuntimeDirectory"], "fleet-status-rehearsal")
+        self.assertEqual(sender["serviceConfig"]["RuntimeDirectoryMode"], "0700")
+        self.assertEqual(sender["onSuccess"], ["fleet-status-leak-check.service"])
+        self.assertEqual(sender["onFailure"], ["fleet-status-leak-check.service"])
+        self.assertEqual(UNITS["fleet-status-send"]["onSuccess"], [])
+
+    def test_the_leak_check_is_root_sandboxed_without_network_and_removes_the_snapshot(self):
+        unit = self.BARE["units"]["fleet-status-leak-check"]
+        sc = unit["serviceConfig"]
+        self.assertEqual(unit["after"], ["fleet-status-send.service"])
+        self.assertNotIn("User", sc)
+        self.assertNotIn("DynamicUser", sc)
+        self.assertEqual(as_list(sc["CapabilityBoundingSet"]), ["CAP_NET_ADMIN"])
+        self.assertEqual(sc["IPAddressDeny"], "any")
+        self.assertEqual(sorted(as_list(sc["RestrictAddressFamilies"])), ["AF_NETLINK", "AF_UNIX"])
+        self.assertEqual((sc["ProtectSystem"], sc["ProtectHome"], sc["PrivateDevices"]), ("strict", True, True))
+        self.assertEqual(sc["RuntimeDirectoryPreserve"], "no")
+        self.assertEqual(sc["Type"], "oneshot")
+        self.assertEqual(sc["NoNewPrivileges"], True)
+        self.assertEqual(sc["MemoryDenyWriteExecute"], True)
+        paths = as_list(sc["InaccessiblePaths"])
+        for hidden in ("-/run/secrets", "-/run/user", "-/run/fleet-status"):
+            self.assertIn(hidden, paths)
+        for writable in ("ReadWritePaths", "BindPaths", "StateDirectory", "LoadCredential"):
+            self.assertNotIn(writable, sc)
+        self.assertEqual(unit["wantedBy"], [])
+
+    def test_the_leak_check_is_told_names_never_secrets(self):
+        cfg = config_of(self.BARE, "fleet-status-leak-check")
+        self.assertEqual(cfg["snapshot"], "/run/fleet-status-rehearsal/snapshot.json")
+        self.assertEqual(sorted(cfg["keys"]), sorted(PEER_KEYS))
+        self.assertEqual(cfg["addresses"], ["192.0.2.10"])
+        self.assertEqual(cfg["endpointHosts"], [])  # no endpoint set
+        self.assertEqual(sorted(cfg["accounts"]), ["example-tern", "example-user"])
+        self.assertEqual(config_of(self.CONFIGURED, "fleet-status-leak-check")["endpointHosts"], ["admin.example.test"])
+        self.assertNotIn("/run/keys", json.dumps(cfg))
+
+    def test_the_result_command_is_installed_only_in_rehearsal(self):
+        self.assertIn("fleet-status-rehearsal-result", self.BARE["commands"])
+        self.assertNotIn("fleet-status-rehearsal-result", REPORT["rehearsal"]["off"]["commands"])
+        text = self.BARE["commandText"]
+        self.assertIn("rehearsal-result", text)
+        for forbidden in ("sudo", "systemctl", "rm ", "tee"):
+            self.assertNotIn(forbidden, text)
+        path = re.search(r"(/nix/store/\S+\.json)", text).group(1)
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.assertEqual(
+            (cfg["senderUnit"], cfg["leakUnit"], cfg["userUnitsDeclared"]),
+            ("fleet-status-send.service", "fleet-status-leak-check.service", True),
+        )
+        self.assertTrue(cfg["journalctl"].endswith("/bin/journalctl"))
+
+    def test_the_new_refusals(self):
+        for name in (
+            "rehearsal-without-host",
+            "rehearsal-with-a-bad-endpoint",
+            "rehearsal-with-a-key-in-the-store",
+            "carrier-without-runtime-directory",
+            "carrier-with-another-runtime-directory",
+        ):
+            with self.subTest(name):
+                self.assertEqual(REPORT["refused"][name]["type"], "assertion")
+                self.assertTrue(REPORT["refused"][name]["messages"])
+
+
+class UserUnitCarrier(unittest.TestCase):
+    def test_a_carrier_that_does_not_read_home_keeps_homes_hidden_and_gets_its_runtime_directory_only(self):
+        sc = REPORT["carrierWithoutHome"]
+        self.assertEqual(sc["ProtectHome"], "tmpfs")
+        self.assertEqual(as_list(sc["BindReadOnlyPaths"]), ["-/run/user/1000"])
+
+    def test_reads_home_keeps_its_meaning_and_other_hosts_hide_homes_entirely(self):
+        carrier = UNITS["fleet-status-tern-host-b"]["serviceConfig"]
+        self.assertEqual(carrier["ProtectHome"], "read-only")
+        self.assertNotIn("BindReadOnlyPaths", carrier)
+        other = UNITS["fleet-status-tern-host-a"]["serviceConfig"]
+        self.assertEqual(other["ProtectHome"], True)
+        self.assertNotIn("BindReadOnlyPaths", other)
 
 
 if __name__ == "__main__":

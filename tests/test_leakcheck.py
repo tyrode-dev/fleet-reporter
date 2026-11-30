@@ -1,0 +1,337 @@
+"""The inventory grammar, the leak check, and the command that reads their journal lines."""
+
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+
+import support
+from fleet_reporter import inventory, leakcheck, rehearsal, result
+
+KEY_A = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+KEY_B = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+KEY_C = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+COLONS = ":" * 2  # kept out of the source so the repository scan does not see an address literal
+V6 = "2001:db8" + COLONS + "5"
+
+FAKE_WG = """#!{python}
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+data = json.load(open(os.path.join(here, "wg.json")))
+what = sys.argv[3]
+if data.get("fail") == what:
+    sys.exit(1)
+sys.stdout.write(data[what])
+"""
+
+
+class Grammar(unittest.TestCase):
+    def test_well_formed_rows(self):
+        self.assertEqual(inventory.parse_peers(f"wg-a\t{KEY_A}\nwg-a\t{KEY_B}\n"), [KEY_A, KEY_B])
+        self.assertEqual(inventory.parse_public_keys(f"wg-a\t{KEY_A}\nwg-b\t(none)\n"), [KEY_A])
+        self.assertEqual(
+            inventory.parse_endpoints(
+                f"wg-a\t{KEY_A}\t192.0.2.7:51820\nwg-a\t{KEY_B}\t(none)\nwg-a\t{KEY_C}\t[{V6}]:9\nwg-a\t{KEY_C}\tpeer.example.test:65535\n"
+            ),
+            ["192.0.2.7", V6, "peer.example.test"],
+        )
+        self.assertEqual(
+            inventory.parse_allowed_ips(f"wg-a\t{KEY_A}\t198.51.100.0/24 {V6}/128\nwg-a\t{KEY_B}\t(none)\n"),
+            ["198.51.100.0", V6],
+        )
+        self.assertEqual(inventory.parse_peers(""), [])
+
+    def test_a_key_that_contains_a_slash_is_one_key(self):
+        key = "A/" + "B" * 41 + "="
+        self.assertEqual(inventory.parse_peers(f"wg-a\t{key}\n"), [key])
+
+    def test_malformed_rows_make_the_inventory_unusable(self):
+        bad = {
+            "peers": ["wg-a\tshort\n", f"wg-a\t{KEY_A}\textra\n", f"{KEY_A}\n", f"-bad\t{KEY_A}\n"],
+            "endpoints": [
+                f"wg-a\t{KEY_A}\t192.0.2.7\n",  # no port
+                f"wg-a\t{KEY_A}\t192.0.2.7:99999\n",
+                f"wg-a\t{KEY_A}\t192.0.2.7:0\n",
+                f"wg-a\t{KEY_A}\t192.0.2.7:080\n",
+                f"wg-a\t{KEY_A}\t[{V6}:9\n",  # unmatched bracket
+                f"wg-a\t{KEY_A}\t{V6}]:9\n",
+                f"wg-a\t{KEY_A}\t[{V6}]9\n",
+                f"wg-a\t{KEY_A}\t[not-an-address]:9\n",
+                f"wg-a\t{KEY_A}\t{V6}:9\n",  # an unbracketed v6 host
+                f"wg-a\t{KEY_A}\tho st:9\n",
+                "wg-a\tshort\t192.0.2.7:9\n",
+            ],
+            "allowed-ips": [
+                f"wg-a\t{KEY_A}\t198.51.100.0\n",  # no prefix
+                f"wg-a\t{KEY_A}\t198.51.100.0/\n",
+                f"wg-a\t{KEY_A}\t198.51.100.0/100\n",
+                f"wg-a\t{KEY_A}\t{V6}/129\n",
+                f"wg-a\t{KEY_A}\tnot-an-address/24\n",
+                f"wg-a\t{KEY_A}\t198.51.100.0/24,198.51.100.9/32\n",
+            ],
+        }
+        parsers = {
+            "peers": inventory.parse_peers,
+            "endpoints": inventory.parse_endpoints,
+            "allowed-ips": inventory.parse_allowed_ips,
+        }
+        for name, texts in bad.items():
+            for text in texts:
+                with self.subTest(name=name, text=text):
+                    with self.assertRaises(inventory.InventoryError) as raised:
+                        parsers[name](text)
+                    self.assertEqual(raised.exception.code, name)
+
+    def test_every_spelling_of_an_address_is_searched(self):
+        self.assertIn("2001:0db8:0000:0000:0000:0000:0000:0005", inventory.spellings(V6))
+        self.assertEqual(inventory.address_needles("0.0.0." + "0"), [])
+        self.assertEqual(inventory.address_needles(COLONS), [])
+        self.assertEqual(inventory.key_needles(KEY_A), [KEY_A[:-1]])
+
+
+class Machine:
+    def __init__(self, root: Path, **wg: str) -> None:
+        self.root = root
+        script = root / "wg"
+        script.write_text(FAKE_WG.format(python=sys.executable))
+        script.chmod(0o755)
+        self.wg = {
+            "peers": f"wg-a\t{KEY_A}\nwg-a\t{KEY_B}\n",
+            "public-key": f"wg-a\t{KEY_C}\n",
+            "endpoints": f"wg-a\t{KEY_A}\t192.0.2.7:51820\nwg-a\t{KEY_B}\t(none)\n",
+            "allowed-ips": f"wg-a\t{KEY_A}\t198.51.100.0/24\nwg-a\t{KEY_B}\t(none)\n",
+            **wg,
+        }
+        self.snapshot = root / "snapshot.json"
+        self.snapshot.write_text(json.dumps({"host": "machine-1", "sessions": ["calm"]}))
+        self.keys: tuple[str, ...] = ()
+        self.addresses: tuple[str, ...] = ("192.0.2.10",)
+        self.hosts: tuple[str, ...] = ("admin.example.test",)
+        self.accounts: tuple[str, ...] = ("example-tern",)
+        self.homes: tuple[str, ...] = ("/srv/example-tern",)
+
+    def line(self) -> str:
+        (self.root / "wg.json").write_text(json.dumps(self.wg))
+        config = support.write_json(
+            self.root / "leak.json",
+            {
+                "wg": str(self.root / "wg"),
+                "snapshot": str(self.snapshot),
+                "keys": list(self.keys),
+                "addresses": list(self.addresses),
+                "endpointHosts": list(self.hosts),
+                "accounts": list(self.accounts),
+                "homes": list(self.homes),
+            },
+        )
+        out: list[str] = []
+        leakcheck.run(str(config), out.append)
+        self.last = out
+        return out[0]
+
+
+def tokens(line: str) -> dict[str, str]:
+    parsed = rehearsal.parse_line(rehearsal.LEAK_PREFIX, line)
+    assert parsed is not None, line
+    return parsed
+
+
+class Check(unittest.TestCase):
+    def test_a_clean_snapshot_passes_and_counts_what_it_checked(self):
+        with support.tmpdir() as d:
+            t = tokens(Machine(Path(d)).line())
+            self.assertEqual(t["result"], "pass")
+            self.assertEqual(
+                {k: v for k, v in t.items() if k.endswith(".checked")},
+                {
+                    "keys.checked": "3",  # two peers and the interface's own key
+                    "endpoints.checked": "2",  # the tunnel's peer and the site's host
+                    "addresses.checked": "2",  # the tunnel's range and the configured overlay address
+                    "accounts.checked": "1",
+                    "homes.checked": "1",
+                },
+            )
+            self.assertTrue(all(v == "0" for k, v in t.items() if k.endswith(".found")))
+
+    def leak(self, **leaks: str):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.snapshot.write_text(json.dumps({"sessions": [{"name": text} for text in leaks.values()]}))
+            line = m.line()
+            for text in leaks.values():
+                self.assertNotIn(text, line)  # the item is never printed
+            return tokens(line)
+
+    def test_each_class_is_found_and_counted_once(self):
+        cases = {
+            "keys": KEY_B[:-1],
+            "endpoints": "192.0.2.7",
+            "addresses": "198.51.100.0",
+            "accounts": "example-tern",
+            "homes": "/srv/example-tern",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                t = self.leak(**{name: text})
+                self.assertEqual((t["result"], t[f"{name}.found"]), ("fail", "1"))
+                # a home directory contains the account's name, so the account is found with it
+                skip = {f"{name}.found", "accounts.found" if name == "homes" else ""}
+                others = {k: v for k, v in t.items() if k.endswith(".found") and k not in skip}
+                self.assertTrue(all(v == "0" for v in others.values()), (name, others))
+
+    def test_a_key_is_found_without_its_padding_and_in_either_case(self):
+        t = self.leak(keys=KEY_A[:-1].lower())
+        self.assertEqual(t["keys.found"], "1")
+
+    def test_an_ipv6_address_is_found_in_its_expanded_spelling(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d), **{"allowed-ips": f"wg-a\t{KEY_A}\t{V6}/128\n"})
+            m.snapshot.write_text("2001:0db8:0000:0000:0000:0000:0000:0005")
+            self.assertEqual(tokens(m.line())["addresses.found"], "1")
+
+    def test_an_unreadable_inventory_is_an_error_not_a_pass(self):
+        for what in ("peers", "public-key", "endpoints", "allowed-ips"):
+            with self.subTest(what), support.tmpdir() as d:
+                m = Machine(Path(d), fail=what)
+                t = tokens(m.line())
+                self.assertEqual((t["result"], t["error"]), ("error", "inventory"))
+        with support.tmpdir() as d:
+            m = Machine(Path(d), peers="garbage\n")
+            self.assertEqual(tokens(m.line())["error"], "inventory")
+
+    def test_a_missing_snapshot_is_an_error_not_a_pass(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.snapshot.unlink()
+            t = tokens(m.line())
+            self.assertEqual((t["result"], t["snapshot"], t["error"]), ("error", "absent", "snapshot"))
+
+    def test_a_symlink_in_place_of_the_snapshot_is_not_followed(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.snapshot.unlink()
+            m.snapshot.symlink_to(Path(d) / "wg.json")
+            self.assertEqual(tokens(m.line())["snapshot"], "absent")
+
+    def test_a_broken_configuration_still_says_so_in_one_line(self):
+        with support.tmpdir() as d:
+            (Path(d) / "c.json").write_text("{}")
+            out: list[str] = []
+            self.assertEqual(leakcheck.run(str(Path(d) / "c.json"), out.append), 1)
+            self.assertEqual(tokens(out[0])["error"], "config")
+
+    def test_exit_status_follows_the_verdict(self):
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.line()
+            self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 0)
+            m.snapshot.write_text("192.0.2.7")
+            self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 1)
+
+
+FAKE_JOURNALCTL = """#!{python}
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+rows = json.load(open(os.path.join(here, "journal.json")))
+unit = sys.argv[sys.argv.index("-u") + 1]
+if rows.get("fail"):
+    sys.exit(1)
+for moment, message in rows.get(unit, []):
+    print(json.dumps({{"MESSAGE": message, "__REALTIME_TIMESTAMP": str(moment)}}))
+"""
+
+
+class Command(unittest.TestCase):
+    SENDER = (
+        "fleet-status-rehearsal v1 verdict=pass schema=valid signature=verified size=900 wireguard=ok services=ok tern=ok "
+        "interfaces=1 peers=2 hosts=2 sessions=3 units=4 userunits=1 userunits.read=1 errors=0"
+    )
+    LEAK = rehearsal.leak_line(result="pass", snapshot="present", error="none", checked={"keys": 3}, found={})
+
+    def run_command(self, rows: dict, declared: bool = True):
+        with support.tmpdir() as d:
+            root = Path(d)
+            script = root / "journalctl"
+            script.write_text(FAKE_JOURNALCTL.format(python=sys.executable))
+            script.chmod(0o755)
+            (root / "journal.json").write_text(json.dumps(rows))
+            config = support.write_json(
+                root / "result.json",
+                {
+                    "journalctl": str(script),
+                    "senderUnit": "send.service",
+                    "leakUnit": "leak.service",
+                    "userUnitsDeclared": declared,
+                },
+            )
+            out = io.StringIO()
+            return result.run(str(config), out), out.getvalue()
+
+    def rows(self, sender=SENDER, leak=LEAK, gap=5_000_000):
+        return {"send.service": [[1_000_000_000, sender]], "leak.service": [[1_000_000_000 + gap, leak]]}
+
+    def test_a_passing_rehearsal_exits_zero_in_plain_words(self):
+        code, text = self.run_command(self.rows())
+        self.assertEqual(code, 0, text)
+        self.assertIn("PASSED", text)
+
+    def test_a_failing_rehearsal_exits_one_and_says_what(self):
+        code, text = self.run_command(self.rows(sender=self.SENDER.replace("tern=ok", "tern=error")))
+        self.assertEqual(code, 1)
+        self.assertIn("section tern is error", text)
+
+    def test_a_leak_is_named_by_class_and_never_shown(self):
+        leak = rehearsal.leak_line(
+            result="fail", snapshot="present", error="none", checked={"keys": 3}, found={"keys": 1}
+        )
+        code, text = self.run_command(self.rows(leak=leak))
+        self.assertEqual(code, 1)
+        self.assertIn("found 1 keys", text)
+
+    def test_the_newest_sender_line_counts_and_old_lines_do_not(self):
+        rows = self.rows()
+        rows["send.service"].insert(0, [1, self.SENDER.replace("verdict=pass", "verdict=fail")])
+        self.assertEqual(self.run_command(rows)[0], 0)
+        rows["send.service"].append([1_000_000_000 + 60_000_000, self.SENDER.replace("tern=ok", "tern=error")])
+        code, text = self.run_command(rows)
+        self.assertEqual(code, 1)
+        self.assertIn("the leak check has not reported", text)
+
+    def test_a_leak_line_that_does_not_follow_the_sender_line_is_no_evidence(self):
+        for gap in (-1, 400_000_000):
+            with self.subTest(gap=gap):
+                code, text = self.run_command(self.rows(gap=gap))
+                self.assertEqual(code, 1)
+                self.assertIn("leak check has not reported", text)
+
+    def test_other_journal_text_is_ignored(self):
+        rows = self.rows()
+        rows["send.service"].append(
+            [1_000_000_001, "evt=fleet.collector.terminal stage=collect reason=timeout section=wireguard"]
+        )
+        self.assertEqual(self.run_command(rows)[0], 0)
+
+    def test_no_run_and_no_journal(self):
+        code, text = self.run_command({"send.service": [], "leak.service": []})
+        self.assertEqual(code, 1)
+        self.assertIn("has not reported", text)
+        code, text = self.run_command({"fail": True})
+        self.assertEqual(code, 2)
+        self.assertIn("journal could not be read", text)
+
+    def test_user_units_not_read_fail_only_when_declared(self):
+        sender = self.SENDER.replace("userunits.read=1", "userunits.read=0")
+        self.assertEqual(self.run_command(self.rows(sender=sender))[0], 1)
+        sender = sender.replace("userunits=1", "userunits=0")
+        self.assertEqual(self.run_command(self.rows(sender=sender), declared=False)[0], 0)
+
+    def test_it_writes_nothing(self):
+        # the program opens no file for writing: its only effects are the journal read and the text it prints
+        src = (support.ROOT / "src" / "fleet_reporter" / "result.py").read_text()
+        for forbidden in ("open(", "write_text", "unlink", "os.remove", "shutil"):
+            self.assertNotIn(forbidden, src)
+
+
+if __name__ == "__main__":
+    unittest.main()

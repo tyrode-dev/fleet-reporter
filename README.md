@@ -2,7 +2,7 @@
 
 A small program that runs on one machine of a fleet and reports the fleet's state (devices, tunnels, Tern hosts and sessions, services) to an administration site, as a signed snapshot sent at a fixed interval. It is published as a NixOS module.
 
-**Status:** the snapshot format and its test data are published (tag `format-v1-rev3`); the module, its four units and timer, the sender and the checks are built. Two runs on the real machine wait for the owner (see [Waiting for the owner](#waiting-for-the-owner)). The machine test (a NixOS VM test) is a later work item.
+**Status:** the snapshot format and its test data are published (tag `format-v1-rev3`); the module, its four units and timer, the sender and the checks are built. The module has a rehearsal mode that collects, validates and signs on the real machine and sends nothing (see [Rehearsal on the real machine](#rehearsal-on-the-real-machine)); its virtual-machine test is a package.
 
 ## What lives here, and what does not
 
@@ -66,14 +66,15 @@ Every value above is a placeholder. No option has a default that names a machine
 | Option | Meaning |
 |---|---|
 | `enable` | Turns the reporter on. Off: the module adds nothing (a check evaluates the whole system with and without it and compares). |
-| `endpoint` | Required. `https` URL, origin and path, no query, fragment or credentials. It is also the audience the signature is bound to, so it must equal, character for character, the audience the receiving site expects. |
-| `host` | Required. The host name in the snapshot: `[a-z0-9-]{1,32}`. The site requires it to equal the host bound to the signing key. |
-| `keyId` | Required. The key's identifier in the site's key registry, `[a-z0-9-]{1,32}`. |
-| `signingKeyFile` | Required. Absolute path of the Ed25519 private key, PKCS#8 PEM (`openssl genpkey -algorithm ed25519`), written as a plain string (never interpolate a Nix path: that would copy the key into the store before the module can refuse it). Received as a path only and delivered to the sender with `LoadCredential=`; a non-canonical path, a path inside the store or one with string context is refused at evaluation. Its directory (at least two levels deep, `/run/secrets/fleet-status/` for instance), the top of the tree it sits in and the conventional `/run/secrets` are hidden from the sending unit (each once, each ignored when absent), so they hold the key and nothing the sender needs. Two units that would get the same id in the snapshot (a name and its `.service` spelling, names sharing their first 48 characters) are refused. The site's registry needs the raw public key: `openssl pkey -in KEY -pubout -outform DER \| tail -c 32 \| base64`. |
+| `rehearsal` | Default off. On: the same units collect and assemble, the sender has no network and signs with a throwaway key, and a leak check and the command `fleet-status-rehearsal-result` are added; `endpoint`, `keyId` and `signingKeyFile` may then be unset. See [Rehearsal on the real machine](#rehearsal-on-the-real-machine). |
+| `endpoint` | Required (except in rehearsal). `https` URL, origin and path, no query, fragment or credentials. It is also the audience the signature is bound to, so it must equal, character for character, the audience the receiving site expects. |
+| `host` | Required (also in rehearsal). The host name in the snapshot: `[a-z0-9-]{1,32}`. The site requires it to equal the host bound to the signing key. |
+| `keyId` | Required (except in rehearsal). The key's identifier in the site's key registry, `[a-z0-9-]{1,32}`. |
+| `signingKeyFile` | Required (except in rehearsal). Absolute path of the Ed25519 private key, PKCS#8 PEM (`openssl genpkey -algorithm ed25519`), written as a plain string (never interpolate a Nix path: that would copy the key into the store before the module can refuse it). Received as a path only and delivered to the sender with `LoadCredential=`; a non-canonical path, a path inside the store or one with string context is refused at evaluation. Its directory (at least two levels deep, `/run/secrets/fleet-status/` for instance), the top of the tree it sits in and the conventional `/run/secrets` are hidden from the sending unit (each once, each ignored when absent), so they hold the key and nothing the sender needs. Two units that would get the same id in the snapshot (a name and its `.service` spelling, names sharing their first 48 characters) are refused. The site's registry needs the raw public key: `openssl pkey -in KEY -pubout -outform DER \| tail -c 32 \| base64`. |
 | `sessionNames` | `counts-only` (default): sessions are a count, and a client that names itself through the relay is reported without a name. `names`: session names and such client-reported device labels are reported, normalised to the schema's character set, and nothing else about a session. |
 | `systemUnits` | System units whose state is reported (a name without a type suffix is a service). |
 | `userUnits` | User units whose state is reported; read by the one Tern host with `readsUserUnits = true`, the only host whose fragment may carry them, and exactly these units. They are always listed: with every state `unknown` when that host could not read them. |
-| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits`. |
+| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits` (the unit also reads the declared user units: `environment.XDG_RUNTIME_DIR` must be `/run/user/<uid>`; the unit keeps the home directories hidden and sees only that one directory, read-only, unless `readsHome` is set too; when the directory does not exist yet the unit still starts and the user units are reported `unknown`). |
 | `peerTable.wireguard` | Interface → peer public key → `{ name; alwaysOn; }`. The interfaces named here are the ones reported (at most 8, 64 peers each). A key not listed is reported as `unknown`. `alwaysOn` is the "declared always connected" flag: only such a peer can read as down. Keys stay in the unit that reads WireGuard; the snapshot carries names only. |
 | `peerTable.overlay` | Overlay address → peer name, to name the clients a Tern daemon reports. Never emitted. |
 | `denyAddresses` | Ranges the sending unit cannot reach besides link-local and multicast: the machine's overlay networks. |
@@ -90,6 +91,7 @@ Four services, one timer, a group `fleet-status` and a tmpfiles rule `d /run/fle
 | `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket; the carrier also `systemctl --user show` | use the network; hold a capability; write anywhere |
 | `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments and `systemctl show`; sign with the credential; post over HTTPS | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key |
 | `fleet-status.timer` | | start the sender every 60 s | |
+| `fleet-status-leak-check` (rehearsal only) | root, `CAP_NET_ADMIN` only, started by the sender when it ends | read the tunnel's state and the snapshot in the sender's runtime directory; write that directory | use the network; write elsewhere; see the secrets, user runtime and fragment directories |
 
 All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictNamespaces`, `LockPersonality`, `MemoryDenyWriteExecute` and `SystemCallFilter=@system-service`. Beside each setting, `nix/module.nix` says what evidence it rests on:
 
@@ -98,7 +100,7 @@ All four services are `Type=oneshot` with `TimeoutStartSec=30`, `NoNewPrivileges
 | Recorded as working in the transient-unit experiment on the real machine (specification §4) | the wireguard unit's dynamic user with only `CAP_NET_ADMIN`, `IPAddressDeny=any`, `AF_NETLINK AF_UNIX` (read both interfaces, no TCP, no `/run/secrets`); the Tern collectors with no IP network; the sender as a dynamic user without capability reaching an HTTPS endpoint, with the fragment directory's group; `StandardOutput=truncate:` into a root `0750` directory and `LimitFSIZE=65536`; `ProtectSystem=strict` |
 | This repository's checks (`tests/test_hardening.py`) | `MemoryDenyWriteExecute`: the program, `openssl`, `curl` and stand-ins for `wg` and `tern` run with the kernel's write-xor-execute rule on (`PR_SET_MDWE`, the rule systemd switches on), and the rule is shown to be in force. `SystemCallFilter=@system-service`: every system call of a full tick, traced with `strace`, is in the set `systemd-analyze syscall-filter @system-service` prints |
 | The specification's design, not run on a real machine | the remaining sandboxing settings; `CapabilityBoundingSet=` empty on the sender and the Tern collectors; the sender's `IPAddressDeny` of link-local and multicast |
-| Waits for the owner (below) | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
+| Waits for the real machine (see "Rehearsal on the real machine") | `MemoryDenyWriteExecute` and `SystemCallFilter` on the Tern collectors against the real Tern binary; the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`); the sender's `InaccessiblePaths=` over the key's directory; name resolution of the real endpoint under the sender's address-family filter |
 
 ### Hand-off and failures
 
@@ -205,23 +207,77 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 | `sender` | assembly and signing reproduce every fixture from the fragments it implies; a fragment with an error gives a valid partial snapshot; hostile fragments (symlink, FIFO, directory, oversized, malformed, foreign peer name) become error markers; every unsuccessful run emits exactly one classified event; a run settles once; the signed bytes match the vectors; `counts-only` carries no session name and `names` names and labels and nothing else; |
 | `hardening` | the program under the kernel's write-xor-execute rule, and its system calls against `@system-service` |
 | `module` | the module evaluates; its options, units, sandboxing, hand-off and footprint are as described above; misconfigurations are refused |
+| `rehearsal`, `leakcheck` (in `sender`) | the rehearsing sender builds, validates, signs and verifies, sends nothing and writes one fixed line; the leak check finds each class of inventory and reports counts, never the item; the inventory grammar refuses malformed rows; the result command reads the journal lines and judges them |
+| `vm-test-evaluates` | the virtual-machine test of rehearsal mode evaluates (it is built by `nix build .#rehearsal-vm-test`, not by a check) |
 | `scan` | the repository holds no key, token, address outside the documentation ranges, home path or endpoint outside a short list, and the scan fails on planted examples |
 | `style` | `ruff` and `nixfmt` |
 
 `nix fmt` formats the Nix and Python files.
 
-## Waiting for the owner
+## Rehearsal on the real machine
 
-Two acceptance lines of the work item need the real machine and the real Tern binary and are **not** part of this pull request: a separate pull request will carry the procedure that runs them (against a local stub receiver and a throwaway key, never the real signing key or the real instance).
+The module has two states. Both run the same units, with the same accounts, sandboxes and timer.
 
-1. `MemoryDenyWriteExecute` and `SystemCallFilter` confirmed against the real Tern binary, or dropped from the Tern collectors with the reason recorded here.
-2. The snapshot of the real machine matches the schema and its leak check is clean, from a complete collection.
+| | Normal operation (`rehearsal = false`, the default) | Rehearsal (`rehearsal = true`) |
+|---|---|---|
+| Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId`, `signingKeyFile` may be unset) |
+| Sender's network | IPv4, IPv6 and the system bus; link-local, multicast and `denyAddresses` refused | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`. Sending is impossible, not skipped |
+| Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged. A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
+| Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only as `/run/fleet-status-rehearsal/snapshot.json` (mode 0600, replaced at each run) until the leak check has read it and removed it |
+| Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below |
+| Extra | nothing | the unit `fleet-status-leak-check` (root, sandboxed, no network) and the command `fleet-status-rehearsal-result` |
 
-The same run is also where the settings marked `[owner]` in `nix/module.nix` get confirmed: the sender's `SetCredential=` default (a missing key still starts the unit and is reported as `sign/key-missing`), the sender's masked directories, and name resolution of the real endpoint under the sender's address-family filter.
+### Reading the result
 
-| Unit | All settings | Without MDWE | Without syscall filter | Without both |
-|---|---|---|---|---|
-| `fleet-status-tern-<id>` for each Tern host | not run | not run | not run | not run |
+Run, as any account that can read the journal, and without privilege:
+
+```
+fleet-status-rehearsal-result
+```
+
+It changes nothing. It prints `rehearsal: PASSED` and exits 0 when every one of these holds for the latest run, and otherwise prints `rehearsal: NOT PASSED` with one plain sentence per problem and exits 1 (exit 2: the journal could not be read):
+
+- every collector ran and every section (`wireguard`, `services`, `tern`) is `ok`; a collector that failed shows as its section in error with the `stage.reason` code (`collect.timeout`, `collect.exit-failure`, `collect.unavailable`, `collect.no-output`, `handoff.*`);
+- the snapshot is valid (`schema=valid`) and its signature verified (`signature=verified`);
+- the leak check found nothing (`found=0` for each class) and could read its inventory and the snapshot;
+- the declared user units were positively read (`userunits.read` equals `userunits`).
+
+The lines behind it are written by the units themselves (`journalctl -u fleet-status-send -u fleet-status-leak-check`). Every token is a word from a closed list or a number: no name, label, address or key a collector controls ever appears.
+
+```
+fleet-status-rehearsal v1 verdict=pass schema=valid signature=verified size=<bytes> wireguard=ok services=ok tern=ok interfaces=<n> peers=<n> hosts=<n> sessions=<n> units=<n> userunits=<n> userunits.read=<n> errors=<n> [error.<stage>.<reason>=<n> ...]
+fleet-status-leak-check v1 result=pass snapshot=present error=none keys.checked=<n> keys.found=0 endpoints.checked=<n> endpoints.found=0 addresses.checked=<n> addresses.found=0 accounts.checked=<n> accounts.found=0 homes.checked=<n> homes.found=0
+```
+
+The leak check reads what the machine knows must never appear: the tunnel's peer keys and its own key (`wg show all peers` and `public-key`), their endpoints and allowed addresses, the keys, overlay addresses and endpoint host of the configuration, and the collectors' accounts and home directories. It searches the snapshot for each (a key without its padding; an address in each spelling; case-insensitively) and reports counts per class, never the item. A row of the tunnel's output that does not fit the grammar (family, prefix, brackets, port range) makes the whole inventory unusable and the check says `result=error error=inventory` instead of passing.
+
+### From rehearsal to normal operation
+
+1. Create the signing key on the machine, outside the repository and the store, in a directory of its own at least two levels deep; register its public half with the site.
+2. Set `endpoint`, `keyId` and `signingKeyFile`, and set `rehearsal = false` (or remove it); rebuild and switch.
+3. The next run signs with that key and posts. A missing key is reported once per run as `evt=fleet.collector.terminal stage=sign reason=key-missing section=sender`; a refused post as `stage=send reason=rejected`.
+4. The leak check and `fleet-status-rehearsal-result` are gone with rehearsal. Going back to rehearsal removes the endpoint from the sender's reach again.
+
+### What only the real machine can show
+
+Everything the virtual-machine test and the checks can prove is proved there (below). These items cannot be shown without the real machine, and each is tied to the line that shows it:
+
+| What | Shown by |
+|---|---|
+| The real Tern binary runs under `MemoryDenyWriteExecute` and the `@system-service` filter | the `tern` section is `ok` and `hosts` equals the number of hosts; otherwise `error.collect.exit-failure` or `error.collect.unavailable` for that section. Record the outcome here, or drop the setting from the Tern collectors with the reason |
+| The real user manager supplies the declared user units | `userunits.read` equals `userunits`; a lower count means the carrier could not read them (`unknown` rows) |
+| The tunnel collector reads the real interfaces and names the peers | `wireguard=ok`, `interfaces` and `peers` match the table; an unlisted peer is `unknown` in the snapshot |
+| The snapshot of the real machine is complete and valid | `schema=valid`, `size` below the 64 KiB limit, `errors=0` |
+| The real inventory never reaches the snapshot | `result=pass` and every `found=0` on the real tunnel's keys, endpoints and allowed addresses and the real accounts and home directories; `error=inventory` means the real `wg show` output did not fit the grammar (report the class, not the output) |
+| The sender needs no network in rehearsal on the real machine | `verdict=pass signature=verified` with the sender's address families reduced to the local socket |
+| The masks over the key's directory do not stop the unit from starting | the sender runs at all in rehearsal with the configured `signingKeyFile` set (its directory masked with a leading `-`, ignored if absent) |
+| Name resolution of the real endpoint, the `SetCredential=` default with an absent key, and the real key | only normal operation shows these: the first normal run's `evt=...stage=send reason=network` (resolution) or `stage=sign reason=key-missing` |
+
+### The virtual-machine test
+
+`nix build .#rehearsal-vm-test` boots two guests with the module in rehearsal mode, a synthetic tunnel interface (documentation addresses, repeated-byte keys), a stub workspace program, accounts (one with a user manager and a user unit) and a secrets directory, and asserts from the journal and from inside the real units' sandboxes: a passing rehearsal; a hung collector (its section is an error, the rest intact); a planted leak (a peer named like a key) caught by class and count; that the sender cannot open a network connection (address-family filter and address rule each alone and together, with a positive control); that the tunnel collector cannot open a network connection yet reads the tunnel and cannot read the secrets directory; that the sender can read neither the tunnel nor the secrets directory; that the leak check cannot write outside its runtime directory, cannot reach the network or the secrets directory; and that the carrier of user units sees its own runtime directory and no home. It is a package, not a check, because it needs a machine that can run virtual machines: `nix flake check` only evaluates it (`vm-test-evaluates`).
+
+It does not show that a snapshot arrives signed at a receiver and verifies against the vectors: nothing is sent in rehearsal. That line belongs to normal operation; the signed bytes are checked against the published vectors by the `sender` check, and the rehearsal verifies its own signature.
 
 ## Maintaining
 

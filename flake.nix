@@ -18,10 +18,18 @@
         default = fleet-status;
       };
 
-      packages = forAllSystems (pkgs: rec {
-        fleet-reporter = pkgs.callPackage ./nix/package.nix { };
-        default = fleet-reporter;
-      });
+      packages = forAllSystems (
+        pkgs:
+        rec {
+          fleet-reporter = pkgs.callPackage ./nix/package.nix { };
+          default = fleet-reporter;
+        }
+        # Rehearsal mode against a real service manager, in virtual machines. It is a package, not a check: building it
+        # needs a machine that can run virtual machines (`nix build .#rehearsal-vm-test`).
+        // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          rehearsal-vm-test = import ./nix/vm-test.nix { inherit self pkgs nixpkgs; };
+        }
+      );
 
       checks = forAllSystems (pkgs: import ./nix/checks.nix { inherit self pkgs; });
       formatter = forAllSystems (pkgs: import ./nix/formatter.nix { inherit pkgs; });

@@ -8,6 +8,7 @@ from the closed lists); the sender exits non-zero only when it could not deliver
 from __future__ import annotations
 
 import base64
+import contextlib
 import ipaddress
 import json
 import os
@@ -19,14 +20,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import format as fmt
-from . import units
+from . import rehearsal, units
 from .children import run_child
 from .config import SenderConfig
 from .events import TerminalEvents
 from .fragments import STALE_AFTER_S, FragmentError, read_fragment
-from .signing import SignError, sign, signed_bytes
+from .signing import SignError, generate_key, sign, signed_bytes, verify
 
 SEND_TIMEOUT_S = 10
+#: The file of the rehearsal's snapshot in the unit's private runtime directory.
+SNAPSHOT_FILE = "snapshot.json"
 COLLECTOR_REASONS = ("unavailable", "timeout")
 #: systemd's recorded `Result` of a collector unit -> the `collect` reason.
 RESULT_REASON = {"timeout": "timeout"}
@@ -318,6 +321,80 @@ async def post(cfg: SenderConfig, body: bytes, timestamp: int, signature: bytes)
     return classify_send(result.outcome, result.returncode, result.stdout)
 
 
+REHEARSAL_AUDIENCE = "https://rehearsal.example.test/fleet-status"
+REHEARSAL_KEY_ID = "rehearsal"
+
+
+async def rehearse(
+    cfg: SenderConfig, write: Callable[[str], None], now: Callable[[], float], mono: float | None
+) -> int:
+    """One rehearsal tick: build, validate, sign, verify; keep the snapshot in the runtime directory; send nothing.
+
+    Writes exactly one line, of fixed codes and counts (`rehearsal.sender_line`). Returns 0 when the snapshot is
+    valid and its own signature verifies (a section in error does not change that: the verdict of the whole
+    rehearsal is read from the line), 1 otherwise.
+    """
+    runtime = cfg.runtime_directory
+    if runtime is None:
+        raise ValueError("rehearsal without a runtime directory")
+    moment = now()
+    doc, _ = await assemble(cfg, moment, mono)
+    body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    problems = fmt.check_document(doc)
+    if len(body) > fmt.MAX_BODY_BYTES:
+        write(rehearsal.sender_line(verdict="fail", schema="oversize", signature="not-made", size=len(body), doc=None))
+        return 1
+    if problems:
+        code = problems[0].code if problems[0].code in fmt.CODES else "bad-value"
+        write(
+            rehearsal.sender_line(
+                verdict="fail", schema="invalid", code=code, signature="not-made", size=len(body), doc=None
+            )
+        )
+        return 1
+
+    key = os.path.join(runtime, "rehearsal-key.pem")
+    audience = cfg.endpoint or REHEARSAL_AUDIENCE
+    signature_state = "failed"
+    try:
+        await generate_key(cfg.openssl, key)
+        message = signed_bytes(audience, REHEARSAL_KEY_ID, int(moment), body)
+        signature = await sign(cfg.openssl, key, message)
+        signature_state = (
+            "verified" if await verify(cfg.openssl, key, message, signature, directory=runtime) else "unverified"
+        )
+    except SignError:
+        signature_state = "failed"
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(key)
+    if signature_state == "verified":
+        _keep_snapshot(runtime, body)
+    write(
+        rehearsal.sender_line(
+            verdict="pass" if signature_state == "verified" else "fail",
+            schema="valid",
+            signature=signature_state,
+            size=len(body),
+            doc=doc,
+        )
+    )
+    return 0 if signature_state == "verified" else 1
+
+
+def _keep_snapshot(runtime: str, body: bytes) -> None:
+    """The snapshot, mode 0600, replaced at every run (written beside and renamed over, never half-written)."""
+    fd, path = tempfile.mkstemp(prefix="snapshot-", dir=runtime)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(body)
+        os.replace(path, os.path.join(runtime, SNAPSHOT_FILE))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
 async def run_once(
     cfg: SenderConfig,
     write: Callable[[str], None],
@@ -326,6 +403,12 @@ async def run_once(
     mono: float | None = None,
 ) -> int:
     """One tick. Returns the exit status: 0 when a snapshot was accepted, 1 otherwise."""
+    if cfg.rehearsal:
+        try:
+            return await rehearse(cfg, write, now, mono)
+        except Exception:  # a defect of the sender itself: one line, nothing of the exception
+            write(rehearsal.sender_line(verdict="fail", schema="not-built", signature="not-made", size=0, doc=None))
+            return 1
     events = TerminalEvents(write)
     try:
         return await _tick(cfg, events, now, mono)
