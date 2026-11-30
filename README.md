@@ -74,7 +74,7 @@ Every value above is a placeholder. No option has a default that names a machine
 | `sessionNames` | `counts-only` (default): sessions are a count, and a client that names itself through the relay is reported without a name. `names`: session names and such client-reported device labels are reported, normalised to the schema's character set, and nothing else about a session. |
 | `systemUnits` | System units whose state is reported (a name without a type suffix is a service). |
 | `userUnits` | User units whose state is reported, and exactly these. They are read by their own small unit, `fleet-status-user-units`, which runs as the account of the one Tern host with `readsUserUnits = true`. They are always listed: with every state `unknown` when that unit could not read them (its failure is then a terminal event with the section `user-units`, and no error entry in the snapshot, which has no section for it). |
-| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits` (this account runs the user manager that owns the declared user units: `fleet-status-user-units` runs as it, and `environment.XDG_RUNTIME_DIR` must be `/run/user/<uid>`; the unit that runs the workspace program never sees that directory). |
+| `ternHosts.<id>` | One collector unit per Tern host (at most 8), running as `user` (a named account, never root or uid 0), with `binary` (answers `inspect --json` and `--version`), the unit's `environment` (where the daemon's socket is), `readsHome` (the binary lives under /home: the unit sees it read-only) and `readsUserUnits` (this account runs the user manager that owns the declared user units: `fleet-status-user-units` runs as it, and `environment.XDG_RUNTIME_DIR` must be `/run/user/<uid>`; the unit that runs the workspace program never sees that directory, with or without `readsHome`). |
 | `peerTable.wireguard` | Interface → peer public key → `{ name; alwaysOn; }`. The interfaces named here are the ones reported (at most 8, 64 peers each). A key not listed is reported as `unknown`. `alwaysOn` is the "declared always connected" flag: only such a peer can read as down. Keys stay in the unit that reads WireGuard; the snapshot carries names only. |
 | `peerTable.overlay` | Overlay address → peer name, to name the clients a Tern daemon reports. Never emitted. |
 | `denyAddresses` | Ranges the sending unit cannot reach besides link-local and multicast: the machine's overlay networks. |
@@ -88,7 +88,7 @@ Five kinds of service (six in rehearsal: the leak check; the Tern collector is o
 | Unit | Runs as | May | May not |
 |---|---|---|---|
 | `fleet-status-wireguard` | dynamic user, ambient `CAP_NET_ADMIN` only | ask the kernel for WireGuard state over netlink | open an IP socket (`IPAddressDeny=any`, `AF_NETLINK AF_UNIX`); take any input |
-| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network; hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets) |
+| `fleet-status-tern-<id>` | the Tern host's own account | run `tern inspect --json` on its socket | use the network; hold a capability; write anywhere; see the account's runtime directory (its user manager's and agents' sockets): `/run/user` is inaccessible to it whatever `readsHome` says, because `ProtectHome=read-only` would leave it visible and a process of the account could then start an unsandboxed process through its user manager |
 | `fleet-status-user-units` (when `userUnits` is set) | the carrier account | run this repository's code and `systemctl --user show`, through the one socket `/run/user/<uid>/systemd/private`, which it can use to talk to **that account's user manager** (and so, in principle, to start units there: it runs no workspace program and nothing else of the program's, and has no network) | use the network; see any other file of the runtime directory or any home directory |
 | `fleet-status-system-units` | dynamic user, no capability, after the collectors | run this repository's code and `systemctl show` (over the system bus) for the declared `systemUnits` and for the recorded `Result` of each collector unit; hand both over in its fragment | use the network; write anywhere |
 | `fleet-status-send` | dynamic user, group `fleet-status`, no capability | read the fragments; sign with the credential; post over HTTPS; resolve the endpoint's name | reach link-local, multicast or `denyAddresses`; read WireGuard state; see the directory that holds the key; **talk to the service manager or anything on the system bus** (its socket is masked) |
@@ -188,7 +188,7 @@ The published label pattern (`[A-Za-z0-9 ._:@+-]{1,48}`) accepts a string such a
 | `user@host`, `user@host:443` (not the `tern@` form) | none: no peer is recorded |
 | `tern@phone-x` | `phone-x`, source `claimed` |
 | `tern@db:443` (the whole principal is a host and a port) | `_`, source `claimed`: reduced whole, because the host would otherwise be sent without its port |
-| `tern@` followed by a name that ends in an address or an endpoint, of any length up to the budget (`tern@xxxxxxxx…192.0.2.77`) | `_`, source `claimed`: the whole name is examined before it is cut |
+| `tern@` followed by a name that ends in an address (IPv4 or IPv6) or an endpoint, of any length up to the budget (`tern@xxxxxxxx…192.0.2.77`, `tern@xxxx2001:db8::7`) | `_`, source `claimed`: the whole principal is examined before the name is cut, and an address anywhere in it reduces it (a fixed-seed fuzz test covers IPv4, IPv6 and endpoint tails) |
 | `xtern@phone`, `user@h tern@phone` (the pattern is not anchored) | `phone`, source `claimed` |
 | `tern@db:0443` (a port with a leading zero is not a port) | `db`, source `claimed` |
 | `tern@` and more than 48 letters, digits, dots, underscores or hyphens | the first 48 characters, source `claimed` |
@@ -241,7 +241,7 @@ The module has two states. Both run the same units, with the same accounts, sand
 | | Normal operation (`rehearsal = false`, the default) | Rehearsal (`rehearsal = true`) |
 |---|---|---|
 | Needs | `endpoint`, `keyId`, `signingKeyFile` | `host` only (`endpoint`, `keyId` and `signingKeyFile` may be unset) |
-| Sender's network | IPv4 and IPv6, the name-service daemon's and the resolver's sockets (to resolve the endpoint), the journal; link-local, multicast and `denyAddresses` refused; the system bus masked | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, and the bus, name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
+| Sender's network | IPv4 and IPv6, the name-service daemon's and the resolver's sockets (to resolve the endpoint), the journal; link-local, multicast and `denyAddresses` refused; the system bus and the Nix daemon's socket masked | none: `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX`, a network namespace of its own, and the bus, Nix daemon, name-service and resolver sockets masked. Sending is impossible, not skipped (what stays reachable: below) |
 | Key | the configured one, handed over as a credential | a throwaway Ed25519 key the sender makes in its private runtime directory, uses once and deletes; never persistent, never logged, no core dump (`LimitCORE=0`). A configured `signingKeyFile` is not read and is not handed to the unit, but its directory stays masked |
 | Snapshot | signed and posted to the endpoint | built, validated by the format's own validator, signed, its own signature verified, then kept only in the sender's runtime directory (`/run/private/fleet-status-rehearsal/snapshot.json`, reached as `/run/fleet-status-rehearsal/`; mode 0600, replaced at each run) until the leak check has read it and removed it |
 | Journal | one classified event per unsuccessful run (stage, reason, section) | one line from the sender and one from the leak check, below; nothing on standard error |
@@ -301,7 +301,7 @@ fleet-status-leak-check v1 result=pass snapshot=present error=none keys.checked=
 
 ### What the leak check covers, and what a PASS therefore claims
 
-It reads what the machine knows must never appear: the tunnel's peer keys and its own key (`wg show all peers` and `public-key`), their endpoints and allowed addresses, the keys, overlay addresses and endpoint host of the configuration, and the collectors' accounts and home directories. It searches the **text fields of the snapshot** (every `name`, and the daemon's `version`; never a key of the document, and never a status word, which belongs to the format's own vocabulary or is declared by the module) for each item.
+It reads what the machine knows must never appear: the tunnel's peer keys and its own key (`wg show all peers` and `public-key`), their endpoints and allowed addresses, the keys, overlay addresses and endpoint host of the configuration, and the collectors' accounts and home directories. It searches the **free-text fields of the snapshot**: every field the published schema types as a `label`, except the unit ids. That is the interface names, the peer names, the daemon's `version`, the session names, the clients' `window` (a word the daemon chooses) and the clients' peer names. It never searches a key of the document, a status word, or an id the module itself declares (the host, the Tern hosts and the units: a unit called `example-user-unit` must not make an account called `example-user` a leak). The list is derived from the schema, not kept by hand: a test walks the published schema and fails when a field is neither searched nor deliberately exempted, so a new free-text field cannot be left out.
 
 | Transformation | Covered? |
 |---|---|
@@ -317,25 +317,39 @@ It reads what the machine knows must never appear: the tunnel's peer keys and it
 | part of an item (a prefix of a key, a few octets of an address, a parent directory of a home) | **no** |
 | other encodings (hex, base64 of the item, URL escapes) | **no** |
 | an address inside an allowed range other than the range's own network address | **no** |
-| fields other than `name` and `version` | **no** (they carry no text a daemon chooses) |
+| a field that is not free text: the schema's own vocabulary, the state words systemd supplies, the ids the module declares (host, Tern hosts, units) | **no** (they carry no text a daemon chooses) |
 
 A PASS says: none of the items listed, in the forms marked yes, is in those fields of this snapshot. It says nothing more.
 
 ### What the sender can reach, in rehearsal and in normal operation
 
-The sender only assembles fragments, validates, signs and (in normal operation) posts. It does not read a unit state, so it never needs the service manager nor the system bus: the bus socket is masked for it in **both** modes (`/run/dbus`, `/run/systemd/private`, ignored when absent).
+The sender only assembles fragments, validates, signs and (in normal operation) posts. It does not read a unit state, so it never needs the service manager nor the system bus: the bus socket is masked for it in **both** modes (`/run/dbus`, `/run/systemd/private`, ignored when absent). The **Nix daemon's socket** (`/nix/var/nix/daemon-socket`) is masked for it in both modes too: the daemon fetches addresses, so a requested address could carry data out.
 
 In **normal operation** the sender keeps exactly what it needs to post: IPv4 and IPv6 sockets (link-local, multicast and `denyAddresses` refused), and the name-service and resolver sockets, because it resolves the endpoint's host name; `AF_UNIX` is therefore allowed, and the journal's socket is inherited.
 
-In **rehearsal** nothing on a network is reachable: no address family but the local sockets, and no address. A name lookup from the sandbox would make the name-service cache or the resolver send a DNS query, so those sockets are masked too (`/run/nscd`, `/run/systemd/resolve`, `/var/lib/sss`; a path that does not exist is ignored). What stays reachable is the journal (the sender writes its one line there) and the sender's own runtime directory.
+In **rehearsal** nothing on a network is reachable: no address family but the local sockets, no address, and a **network namespace of its own** (`PrivateNetwork=true`), which also cuts every abstract socket (they belong to a network namespace); filesystem sockets such as the journal's are not affected. A name lookup from the sandbox would make the name-service cache or the resolver send a DNS query, so those sockets are masked too (`/run/nscd`, `/run/systemd/resolve`, `/var/lib/sss`; a path that does not exist is ignored).
 
-The virtual-machine test runs on a machine that has the resolver (`systemd-resolved`) and the name-service cache enabled, and shows from inside the sender's own sandbox that none of three routes produces a DNS query, each with its control (outside the sandbox, or with that one mask lifted):
+The virtual-machine test runs on a machine that has the resolver (`systemd-resolved`), the name-service cache and the Nix daemon, and shows from inside the sender's own sandbox, each with its control (outside the sandbox, or with that one protection lifted), that none of these routes works:
 
-- a lookup through the name-service socket;
-- a lookup through the resolver's own socket (the process's name-service switch reaching `systemd-resolved` directly);
-- a call to the resolver over the system bus (`org.freedesktop.resolve1`).
+- a lookup through the name-service socket, a lookup through the resolver's own socket, and a call to the resolver over the system bus (`org.freedesktop.resolve1`): none produces a DNS query;
+- a connection to the Nix daemon's socket;
+- a connection to an abstract socket;
+- a TCP connection (the address-family filter, the address rule and the private network namespace each alone are enough).
 
-What rehearsal does **not** prevent: the leak check, which runs only in rehearsal, can change the tunnel's settings (it needs the capability that reads the tunnel, and that capability also writes it); and a service that listens on a filesystem socket outside the masked paths is not enumerated: the sender runs only this repository's code and never opens a socket of its own, but nothing here proves that no such socket would answer a DNS query for it.
+**Sockets that remain reachable for the rehearsing sender, and why each is harmless or needed** (the enumeration was made from inside the real unit, with only its command replaced):
+
+| Socket | Why it is reachable | Why that is harmless or needed |
+|---|---|---|
+| the journal's | the sender writes its one line there | needed; the result command filters on the journal's own trusted unit field, so a forged line naming another unit is not returned |
+| the service manager's notify socket | systemd provides it to every service | datagrams from a process that is not the service's main process are ignored |
+| the user database's (`userdb`) | name lookups of the dynamic user | answers local account information only |
+| the hostname service's (varlink) | the machine's name lookups | answers local information only |
+| other `systemd` varlink services (login, import, credentials, manager, machine, factory reset, metrics) | they listen on filesystem sockets | answer local information or refuse by authorisation (for instance `Import.Pull` is refused with "permission denied"); not exhaustively probed |
+| the DHCP client's unprivileged socket, if one runs | a filesystem socket of the machine | answers status only |
+
+Any other filesystem socket of the machine is likewise reachable and **not enumerated**: the sender runs only this repository's code and never opens a socket of its own.
+
+**What rehearsal does not prevent.** The leak check, which runs only in rehearsal, holds `CAP_NET_ADMIN` to read the tunnel, and that capability also writes it: from inside the real unit it set a peer's endpoint to an address and a port of its choosing (the kernel then sent handshake packets there) and added an address and a route to the tunnel. Everything of that kind persists after the unit ends. Two facts bound it: the unit runs only this repository's code, and only in rehearsal; and the tunnel collector holds the same capability in normal operation. It cannot be avoided with this capability. (Issue: remove the capability from the leak check by having the tunnel collector hand it the raw inventory.)
 
 ### From rehearsal to normal operation
 

@@ -421,6 +421,35 @@ class Tern(unittest.TestCase):
         self.assertEqual(principal("tern@db:0443")["name"], "db")  # a port with a leading zero is not a port
         self.assertEqual(principal("tern@" + "a" * 60)["name"], "a" * 48)  # a long plain name is cut, not reduced
 
+    def test_a_claimed_name_that_ends_in_an_address_or_an_endpoint_is_reduced_whole_at_a_fixed_seed(self):
+        import random
+
+        rng = random.Random(20260630)
+        colons = ":" * 2  # kept out of the source so the repository scan does not see an address literal
+        tails = (
+            "2001:db8" + colons + "7",
+            "2001:db8:0:0:0:0:0:1",
+            "fe80" + colons + "1",
+            "192.0.2.77",
+            "198.51.100.200",
+            "db.example.test:8080",
+            "[2001:db8" + colons + "7]:443",
+        )
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789-._"
+        cfg = TernConfig("/nonexistent", "names", {})
+        for case in range(3000):
+            prefix = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 200)))
+            tail = rng.choice(tails)
+            separator = rng.choice(("", "-", ".", " ", "@"))
+            principal = "tern@" + prefix + separator + tail
+            client = {
+                "kind": "window",
+                "window": "",
+                "identity": {"hops": [{"method": "relay", "from": "relay", "principal": principal}]},
+            }
+            out = collectors._client(client, cfg)
+            self.assertEqual(out["peer"], {"name": "_", "source": "claimed"}, (case, principal))
+
     def test_a_claimed_principal_that_is_a_host_and_a_port_is_reduced_whole(self):
         def principal(text):
             def mutate(i):

@@ -58,6 +58,24 @@ let
         sock.sendto(data[:2] + b"\x81\x83" + data[4:6] + b"\0\0\0\0\0\0" + data[12 : i + 5], peer)
   '';
 
+  # An abstract socket (it belongs to a network namespace), and the two probes that connect to a socket.
+  abstractListener = pkgs.writeText "abstract-listener.py" ''
+    import socket, time
+
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind("\0fleet-test-abstract")
+    sock.listen()
+    time.sleep(3600)
+  '';
+  connectProbe = pkgs.writeText "connect-probe.py" ''
+    import socket, sys
+
+    path = sys.argv[1]
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect("\0" + path[1:] if path.startswith("@") else path)
+    print("connec" + "ted")
+  '';
+
   guest =
     {
       peerName,
@@ -131,6 +149,13 @@ let
             binary = "${ternStub}";
             environment.TERN_TEST_HOST = "host-a";
           };
+          # A workspace host whose account has a user manager and that reads its home (as the README's example does).
+          host-c = {
+            user = "tern-b";
+            binary = "${ternStub}";
+            readsHome = true;
+            environment.TERN_TEST_HOST = "host-c";
+          };
           host-b = {
             user = "tern-b";
             binary = "${ternStub}";
@@ -160,6 +185,7 @@ let
       systemd.services.fleet-status-tern-host-a.serviceConfig.TimeoutStartSec =
         pkgs.lib.mkForce hostATimeout;
       systemd.services.fleet-status-tern-host-b.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
+      systemd.services.fleet-status-tern-host-c.serviceConfig.TimeoutStartSec = pkgs.lib.mkForce 240;
     };
 in
 pkgs.testers.runNixOSTest {
@@ -182,6 +208,7 @@ pkgs.testers.runNixOSTest {
     WG = "fleet-status-wireguard.service"
     USER_UNITS = "fleet-status-user-units.service"
     TERN_B = "fleet-status-tern-host-b.service"
+    TERN_C = "fleet-status-tern-host-c.service"  # `readsHome = true`, the same account
     RESULT = "/run/current-system/sw/bin/fleet-status-rehearsal-result"
     PY = "${pkgs.python3}/bin/python3"
 
@@ -281,7 +308,7 @@ pkgs.testers.runNixOSTest {
     sender_line, leak_line = rehearse(machine)
     assert has(sender_line, "verdict=pass", "schema=valid", "signature=verified"), sender_line
     assert has(sender_line, "wireguard=ok", "services=ok", "tern=ok", "userunits=1", "userunits.read=1", "errors=0"), sender_line
-    assert has(sender_line, "hosts=2", "sessions=0"), sender_line  # counts-only: no session names, a count of none
+    assert has(sender_line, "hosts=3", "sessions=0"), sender_line  # counts-only: no session names, a count of none
     assert has(leak_line, "result=pass", "snapshot=present", "error=none"), leak_line
     assert all(has(leak_line, f"{c}.found=0") for c in ("keys", "endpoints", "addresses", "accounts", "homes")), leak_line
     assert has(leak_line, "keys.checked=2"), leak_line  # the configured peer and the interface's own key
@@ -305,7 +332,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("touch /etc/fleet-test-hang-host-a")
     sender_line, leak_line = rehearse(machine)
     assert has(sender_line, "tern=error", "error.collect.timeout=1", "errors=1"), sender_line
-    assert has(sender_line, "wireguard=ok", "services=ok", "hosts=1"), sender_line
+    assert has(sender_line, "wireguard=ok", "services=ok", "hosts=2"), sender_line
     assert has(sender_line, "verdict=pass", "signature=verified"), sender_line
     status, text = result(machine)
     assert status == 1 and "section tern is error" in text, text
@@ -334,7 +361,7 @@ pkgs.testers.runNixOSTest {
     #    filter and the address rule each alone and together, each with the control that the probe works without it.
     machine.succeed("systemd-run --unit=probe-listener --collect " + PY + " -m http.server 8080 --bind localhost")
     machine.wait_until_succeeds("${pkgs.curl}/bin/curl -s -o /dev/null http://localhost:8080/")
-    refused(machine, SEND, connect(8080), ("RestrictAddressFamilies", "IPAddressDeny"), "connected", "tcp connect")
+    refused(machine, SEND, connect(8080), ("RestrictAddressFamilies", "IPAddressDeny", "PrivateNetwork"), "connected", "tcp connect")
     for name in ("AF_INET", "AF_INET6"):
         refused(machine, SEND, family(name), ("RestrictAddressFamilies",), "opened", name)
     status, text = inside(machine, SEND, family("AF_UNIX"))
@@ -344,6 +371,23 @@ pkgs.testers.runNixOSTest {
     assert status != 0 and "connected" not in text, text
     status, text = inside(machine, SEND, family("AF_INET"), drop=("IPAddressDeny",))
     assert status != 0 and "opened" not in text, text
+    # the private network namespace alone is enough for a connection too
+    status, text = inside(machine, SEND, connect(8080), drop=("RestrictAddressFamilies", "IPAddressDeny"))
+    assert status != 0 and "connected" not in text, text
+
+    # 4a. The sender reaches neither the Nix daemon's socket nor an abstract socket: each with its control (the same
+    #     probe by root outside any sandbox, and inside the unit's own sandbox with that one protection lifted).
+    machine.succeed("systemd-run --unit=probe-abstract --collect " + PY + " ${abstractListener}")
+    machine.wait_until_succeeds(PY + " ${connectProbe} @fleet-test-abstract")
+    machine.succeed(PY + " ${connectProbe} /nix/var/nix/daemon-socket/socket")
+    for name, target, unmask, drop in (
+        ("nix daemon", "/nix/var/nix/daemon-socket/socket", ("/nix/var/nix/daemon-socket",), ()),
+        ("abstract socket", "@fleet-test-abstract", (), ("PrivateNetwork",)),
+    ):
+        status, text = inside(machine, SEND, f"{PY} ${connectProbe} {target}")
+        assert status != 0 and "connected" not in text, (name, text)
+        status, text = inside(machine, SEND, f"{PY} ${connectProbe} {target}", drop=drop, unmask=unmask)
+        assert status == 0 and "connected" in text, ("control", name, text)
 
     # 4b. A name lookup from the sender's sandbox produces no query (the name-service daemon's socket is masked);
     #     the control, without the masks, makes the daemon ask the resolver.
@@ -425,15 +469,23 @@ pkgs.testers.runNixOSTest {
     # 8. The unit that runs the workspace program never sees the account's runtime directory and cannot start a user
     #    unit; the home directories are not visible to it, nor to the unit that reads the user units.
     with step("8 workspace unit"):
-        start_user_unit = "${pkgs.systemd}/bin/systemd-run --user --wait --pipe --quiet ${pkgs.coreutils}/bin/echo started-ok"
-        refused(machine, TERN_B, start_user_unit, ("ProtectHome",), "started-ok", "start a user unit")
+        start_user_unit = "${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR=/run/user/1500 ${pkgs.systemd}/bin/systemd-run --user --wait --pipe --quiet ${pkgs.coreutils}/bin/echo started-ok"
+        # a host that does not read its home: `ProtectHome=true` and the mask each hide the directory
+        refused(machine, TERN_B, start_user_unit, ("ProtectHome", "InaccessiblePaths"), "started-ok", "start a user unit")
+        # a host that reads its home (`ProtectHome=read-only` leaves /run/user visible): only the mask hides it; the
+        # control lifts that one mask and the escape works
+        refused(machine, TERN_C, start_user_unit, ("InaccessiblePaths",), "started-ok", "readsHome: start a user unit")
+        status, text = inside(machine, TERN_C, "${pkgs.coreutils}/bin/ls /run/user")
+        assert status != 0 or "1500" not in text, text
+        status, text = inside(machine, TERN_C, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test")
+        assert status == 0 and "home-synthetic" in text, text  # `readsHome` keeps its meaning: the home is readable
         status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/ls /run/user")
         assert status != 0 or "1500" not in text, text
         assert "visible-test" in machine.succeed("ls ${homeDir}")  # root sees it
         for unit in (TERN_B, USER_UNITS):
             status, text = inside(machine, unit, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test")
             assert status != 0 and "home-synthetic" not in text, (unit, text)
-        status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test", drop=("ProtectHome",))
+        status, text = inside(machine, TERN_B, "${pkgs.coreutils}/bin/cat ${homeDir}/visible-test", drop=("ProtectHome", "InaccessiblePaths"))
         assert status == 0 and "home-synthetic" in text, text  # the control: the file is readable by the account
 
     # 8b. The unit that reads the user units reads them, through the one socket it is given, and sees no more of

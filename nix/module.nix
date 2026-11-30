@@ -291,6 +291,9 @@ let
           # runtime directory (its user manager's sockets, an agent's) is never visible to this unit: the user units
           # are read by their own unit, which runs no workspace program.
           ProtectHome = if host.readsHome then "read-only" else true;
+          # [test] Whatever `ProtectHome` leaves, `/run/user` (the user manager's and agents' sockets, which a
+          # process of the account could use to start an unsandboxed process) is not there for the workspace program.
+          InaccessiblePaths = [ "-/run/user" ];
         };
     };
 
@@ -320,9 +323,12 @@ let
   };
   # The sender reads no unit state: it never needs the system bus, so its socket is masked in both modes (a path that
   # does not exist is ignored).
+  # The Nix daemon's socket is masked too, in both modes: the daemon fetches addresses, so a requested address could
+  # carry data out, and the sender has no use for it.
   busPaths = [
     "/run/dbus"
     "/run/systemd/private"
+    "/nix/var/nix/daemon-socket"
   ];
   nameServicePaths = [
     "/run/nscd"
@@ -336,6 +342,9 @@ let
   senderNoNetwork = {
     RestrictAddressFamilies = [ "AF_UNIX" ];
     IPAddressDeny = "any";
+    # A network namespace of its own, with no interface: also cuts every abstract socket (they belong to a network
+    # namespace). Filesystem sockets (the journal's) are not affected.
+    PrivateNetwork = true;
     # A name lookup from the sandbox would make the system's name-service daemon (or the resolver) send a DNS query,
     # which can carry data out. The sender never resolves a name; the sockets of those services are masked (a path
     # that does not exist is ignored). What stays reachable: the journal (README).

@@ -93,6 +93,68 @@ class Grammar(unittest.TestCase):
         self.assertIn(KEY_A, inventory.key_needles(KEY_A))
 
 
+#: The schema fields the leak check does not search, and why (a field not named here and not searched fails a test).
+EXEMPT = {
+    ("schema",): "the format's own identifier (a constant)",
+    ("host",): "the host id, declared in the module",
+    ("collectedAt",): "the time, in a fixed pattern",
+    ("wireguard", "status"): "a closed vocabulary",
+    ("services", "status"): "a closed vocabulary",
+    ("tern", "status"): "a closed vocabulary",
+    ("services", "units", "*", "id"): "the unit id, declared in the module (`systemUnits`, `userUnits`)",
+    ("services", "units", "*", "scope"): "a closed vocabulary",
+    ("services", "units", "*", "load"): "a state word that systemd supplies for a declared unit",
+    ("services", "units", "*", "active"): "a state word that systemd supplies for a declared unit",
+    ("services", "units", "*", "sub"): "a state word that systemd supplies for a declared unit",
+    ("services", "units", "*", "result"): "a state word that systemd supplies for a declared unit",
+    ("tern", "hosts", "*", "id"): "the host id, declared in the module",
+    ("tern", "hosts", "*", "clients", "*", "kind"): "a closed vocabulary",
+    ("tern", "hosts", "*", "clients", "*", "via"): "a closed vocabulary",
+    ("tern", "hosts", "*", "clients", "*", "peer", "source"): "a closed vocabulary",
+    ("errors", "*", "section"): "a fixed pattern of declared ids",
+    ("errors", "*", "stage"): "a closed vocabulary",
+    ("errors", "*", "reason"): "a closed vocabulary",
+}
+
+
+def schema_string_fields(schema):
+    """(path, kind) of every string-valued field of the published schema; kind is `label` for a free-text label,
+    `other` for anything else (an enum, a constant, a word, an id, a pattern)."""
+    defs = schema["$defs"]
+    out = []
+
+    def kind_of(node):
+        if "$ref" in node:
+            return "label" if node["$ref"] == "#/$defs/label" else kind_of(defs[node["$ref"].split("/")[-1]])
+        if "enum" in node or "const" in node:
+            return "other" if all(isinstance(v, str) for v in node.get("enum", [node.get("const")])) else None
+        return "other" if node.get("type") == "string" else None
+
+    def walk(node, path):
+        node = defs[node["$ref"].split("/")[-1]] if "$ref" in node and kind_of(node) is None else node
+        kind = kind_of(node)
+        if kind is not None:
+            out.append((path, kind))
+            return
+        for sub in node.get("allOf", []) + node.get("anyOf", []) + node.get("oneOf", []):
+            walk(sub, path)
+        for key, value in node.get("properties", {}).items():
+            walk(value, (*path, key))
+        if "items" in node:
+            walk(node["items"], (*path, "*"))
+
+    walk(schema, ())
+    return sorted(set(out))
+
+
+def snapshot_with(*names: str) -> str:
+    """A snapshot (in the published shape) whose session names are `names`."""
+    host = {"id": "host-a", "version": "1.2.3", "sessions": [{"name": n, "shown": True, "tabs": 1} for n in names]}
+    return json.dumps(
+        {"schema": "socle.fleet-status/v1", "host": "machine-1", "tern": {"status": "ok", "hosts": [host]}}
+    )
+
+
 class Machine:
     def __init__(self, root: Path, **wg: str) -> None:
         self.root = root
@@ -160,7 +222,7 @@ class Check(unittest.TestCase):
     def leak(self, **leaks: str):
         with support.tmpdir() as d:
             m = Machine(Path(d))
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": text} for text in leaks.values()]}))
+            m.snapshot.write_text(snapshot_with(*leaks.values()))
             line = m.line()
             for text in leaks.values():
                 self.assertNotIn(text, line)  # the item is never printed
@@ -190,7 +252,7 @@ class Check(unittest.TestCase):
     def test_an_ipv6_address_is_found_in_its_expanded_spelling(self):
         with support.tmpdir() as d:
             m = Machine(Path(d), **{"allowed-ips": f"wg-a\t{KEY_A}\t{V6}/128\n"})
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": "2001:0db8:0000:0000:0000:0000:0000:0005"}]}))
+            m.snapshot.write_text(snapshot_with("2001:0db8:0000:0000:0000:0000:0000:0005"))
             self.assertEqual(tokens(m.line())["addresses.found"], "1")
 
     def test_a_key_with_a_slash_is_found_in_the_form_the_label_filter_gives_it(self):
@@ -201,7 +263,7 @@ class Check(unittest.TestCase):
             self.assertNotEqual(label, key)  # the collector really does change it
             for text in (label, key, key[:-1], f"see {label}"):
                 with self.subTest(text=text):
-                    m.snapshot.write_text(json.dumps({"sessions": [{"name": text}]}))
+                    m.snapshot.write_text(snapshot_with(text))
                     self.assertEqual(tokens(m.line())["keys.found"], "1", text)
 
     def test_a_home_path_is_found_in_the_form_the_label_filter_gives_it(self):
@@ -210,7 +272,7 @@ class Check(unittest.TestCase):
             m.homes = ("/srv/example-tern",)
             for text in (collectors.safe_label("/srv/example-tern"), "in /srv/example-tern/x", "_srv_example-tern"):
                 with self.subTest(text=text):
-                    m.snapshot.write_text(json.dumps({"sessions": [{"name": text}]}))
+                    m.snapshot.write_text(snapshot_with(text))
                     self.assertEqual(tokens(m.line())["homes.found"], "1", text)
 
     def test_every_form_the_collector_can_emit_is_among_the_needles(self):
@@ -225,7 +287,7 @@ class Check(unittest.TestCase):
             m = Machine(Path(d), endpoints=f"wg-a\t{KEY_A}\t[{scoped}%eth1]:51820\n")
             t = tokens(m.line())
             self.assertEqual((t["result"], t["endpoints.checked"]), ("pass", "2"))
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": scoped}]}))
+            m.snapshot.write_text(snapshot_with(scoped))
             self.assertEqual(tokens(m.line())["endpoints.found"], "1")
             self.assertNotIn("%eth1", " ".join(m.last))
 
@@ -256,10 +318,53 @@ class Check(unittest.TestCase):
             t = tokens(m.line())
             self.assertEqual((t["result"], t["accounts.found"], t["accounts.checked"]), ("pass", "0", str(len(names))))
             # as a whole word in a text value it is found; inside a longer word it is not (a short needle)
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": "work as tern today"}]}))
+            m.snapshot.write_text(snapshot_with("work as tern today"))
             self.assertEqual(tokens(m.line())["accounts.found"], "1")
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": "internal-tokens"}]}))
+            m.snapshot.write_text(snapshot_with("internal-tokens"))
             self.assertEqual(tokens(m.line())["accounts.found"], "0")
+
+    def test_a_window_named_like_an_account_or_a_single_label_host_is_found(self):
+        # `window` is a word the daemon chooses (any lower-case word up to 32 characters)
+        with support.tmpdir() as d:
+            m = Machine(Path(d))
+            m.accounts = ("example-tern",)
+            m.hosts = ("vpnbox",)
+            for field, text, found in (
+                ("accounts.found", "example-tern", "1"),
+                ("endpoints.found", "vpnbox", "1"),
+                ("accounts.found", "someone-else", "0"),
+            ):
+                with self.subTest(text=text):
+                    m.snapshot.write_text(
+                        json.dumps({"tern": {"hosts": [{"id": "host-a", "clients": [{"window": text}]}]}})
+                    )
+                    self.assertEqual(tokens(m.line())[field], found)
+
+    def test_every_free_text_field_of_the_published_schema_is_searched(self):
+        schema = json.loads((support.ROOT / "schema" / "fleet-status-v1.schema.json").read_text())
+        searched, exempt = set(), set()
+        for path, kind in schema_string_fields(schema):
+            (searched if kind == "label" and path not in EXEMPT else exempt).add(path)
+        self.assertEqual(
+            searched, set(leakcheck.LABEL_PATHS), "a free-text field is not searched, or one is listed that is not"
+        )
+        # what is not searched is a deliberate, named exemption: nothing new can slip through unclassified
+        self.assertEqual(
+            {p: EXEMPT[p] for p in exempt if p in EXEMPT}.keys(), exempt, "a field of the schema is not classified"
+        )
+
+    def test_every_label_value_of_a_published_fixture_is_among_the_searched_values(self):
+        schema = json.loads((support.ROOT / "schema" / "fleet-status-v1.schema.json").read_text())
+        for name in ("full-names", "at-limits-services-and-tern", "stale-sections"):
+            doc = json.loads((support.ROOT / "fixtures" / "v1" / "valid" / f"{name}.json").read_text())
+            expected = sorted(
+                v.lower()
+                for path, kind in schema_string_fields(schema)
+                if kind == "label" and path not in EXEMPT
+                for v in leakcheck._values_at(doc, path)
+            )
+            self.assertEqual(sorted(leakcheck.string_values(doc)), expected, name)
+            self.assertTrue(expected, name)
 
     def test_a_json_key_is_never_searched(self):
         with support.tmpdir() as d:
@@ -311,7 +416,7 @@ class Check(unittest.TestCase):
             m = Machine(Path(d))
             m.line()
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 0)
-            m.snapshot.write_text(json.dumps({"sessions": [{"name": "192.0.2.7"}]}))
+            m.snapshot.write_text(snapshot_with("192.0.2.7"))
             self.assertEqual(leakcheck.run(str(m.root / "leak.json"), lambda _: None), 1)
 
 

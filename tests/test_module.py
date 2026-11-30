@@ -181,7 +181,7 @@ class Units(unittest.TestCase):
         self.assertEqual(sc["SetCredential"], "signing-key:")
         # The key's directory, the top of its tree and the conventional secrets directory, each once, each ignored when absent.
         # The sender reads no unit state, so the system bus's socket is masked as well (in both modes).
-        buses = ["-/run/dbus", "-/run/systemd/private"]
+        buses = ["-/run/dbus", "-/run/systemd/private", "-/nix/var/nix/daemon-socket"]
         self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/keys", "-/run/secrets", *buses])
         self.assertEqual(REPORT["masks"]["placeholder"], ["-/run/keys", "-/run/secrets", *buses])
         self.assertEqual(REPORT["masks"]["secretsKey"], ["-/run/secrets/fleet-status", "-/run/secrets", *buses])
@@ -192,7 +192,8 @@ class Units(unittest.TestCase):
             "fleet-status-tern-host-b",
         ):
             self.assertNotIn("SetCredential", UNITS[other]["serviceConfig"])
-            self.assertNotIn("InaccessiblePaths", UNITS[other]["serviceConfig"])
+            if "tern" not in other:
+                self.assertNotIn("InaccessiblePaths", UNITS[other]["serviceConfig"])
         self.assertEqual(sc["SupplementaryGroups"], ["fleet-status"])
         self.assertEqual(sorted(sc["RestrictAddressFamilies"]), ["AF_INET", "AF_INET6", "AF_UNIX"])
         self.assertEqual(as_list(sc["IPAddressDeny"]), ["link-local", "multicast", "192.0.2.0/24"])
@@ -339,7 +340,7 @@ class Rehearsal(unittest.TestCase):
     SENDER_DIFFERENCES = {
         "LoadCredential", "SetCredential", "RestrictAddressFamilies", "IPAddressDeny",
         "RuntimeDirectory", "RuntimeDirectoryMode", "RuntimeDirectoryPreserve",
-        "ExecStart", "InaccessiblePaths", "User", "StandardError",
+        "ExecStart", "InaccessiblePaths", "User", "StandardError", "PrivateNetwork",
     }  # fmt: skip
 
     def test_it_needs_no_site_and_no_key(self):
@@ -412,6 +413,14 @@ class Rehearsal(unittest.TestCase):
         masks = as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
         for path in ("-/run/nscd", "-/run/systemd/resolve", "-/run/dbus"):
             self.assertIn(path, masks)
+
+    def test_the_rehearsing_sender_has_a_network_namespace_of_its_own_and_normal_operation_is_unchanged(self):
+        for view in (self.BARE, self.CONFIGURED):
+            self.assertIs(view["units"]["fleet-status-send"]["serviceConfig"]["PrivateNetwork"], True)
+        self.assertNotIn("PrivateNetwork", UNITS["fleet-status-send"]["serviceConfig"])  # it must reach the network
+        for view in (self.BARE, self.CONFIGURED):
+            masks = as_list(view["units"]["fleet-status-send"]["serviceConfig"]["InaccessiblePaths"])
+            self.assertIn("-/nix/var/nix/daemon-socket", masks)
 
     def test_the_sender_and_the_leak_check_share_one_dynamic_user_and_the_sender_keeps_no_core(self):
         send = self.BARE["units"]["fleet-status-send"]["serviceConfig"]
@@ -514,6 +523,13 @@ class UserUnits(unittest.TestCase):
         for key in ("LoadCredential", "SetCredential", "AmbientCapabilities", "ExecStartPre", "ExecStartPost"):
             self.assertNotIn(key, self.SC)
         self.assertIn(self.SC["CapabilityBoundingSet"], ("", [""], []))  # no capability
+
+    def test_every_workspace_program_unit_has_the_runtime_directory_inaccessible_whatever_readsHome_says(self):
+        for host in ("host-a", "host-b"):  # host-b sets `readsHome`
+            sc = UNITS[f"fleet-status-tern-{host}"]["serviceConfig"]
+            with self.subTest(host):
+                self.assertEqual(as_list(sc["InaccessiblePaths"]), ["-/run/user"])
+        self.assertEqual(UNITS["fleet-status-tern-host-b"]["serviceConfig"]["ProtectHome"], "read-only")
 
     def test_the_workspace_program_s_unit_never_sees_the_runtime_directory(self):
         for host in ("host-a", "host-b"):

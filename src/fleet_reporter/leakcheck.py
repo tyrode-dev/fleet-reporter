@@ -55,27 +55,36 @@ async def items(cfg: LeakCheckConfig) -> dict[str, dict[str, list[str]]]:
 WHOLE_WORD_BELOW = 12
 
 
-#: The fields of a snapshot that carry text a daemon, a tunnel or a client chose: every `name` (interface, peer,
-#: session, claimed device) and the daemon's `version`. The rest is the format's own vocabulary (statuses, kinds,
-#: states) or what the module itself declared (the host, unit and host ids): neither can carry a leak.
-TEXT_FIELDS = ("name", "version")
+#: The fields of a snapshot that carry free text: every field the published schema types as a `label` (any text of
+#: letters, digits and a few signs), as paths (`*` is any element of an array). Not here: the schema's own vocabulary
+#: (statuses, kinds, transports, stages, reasons, the time), the words systemd supplies, and the ids the module itself
+#: declares (the host, the Tern hosts, the units: a unit called `example-user-unit` must not make an account called
+#: `example-user` a leak). `tests/test_leakcheck.py` walks the published schema and fails when a field of the schema
+#: is neither listed here nor deliberately exempted, so a new free-text field cannot be left unsearched.
+LABEL_PATHS: tuple[tuple[str, ...], ...] = (
+    ("wireguard", "interfaces", "*", "name"),
+    ("wireguard", "interfaces", "*", "peers", "*", "name"),
+    ("tern", "hosts", "*", "version"),
+    ("tern", "hosts", "*", "sessions", "*", "name"),
+    ("tern", "hosts", "*", "clients", "*", "window"),
+    ("tern", "hosts", "*", "clients", "*", "peer", "name"),
+)
+
+
+def _values_at(node: Any, path: tuple[str, ...]) -> list[str]:
+    if not path:
+        return [node] if isinstance(node, str) else []
+    head, rest = path[0], path[1:]
+    if head == "*":
+        return [v for item in node for v in _values_at(item, rest)] if isinstance(node, list) else []
+    if isinstance(node, dict) and head in node:
+        return _values_at(node[head], rest)
+    return []
 
 
 def string_values(node: Any) -> list[str]:
-    """The text values of a snapshot, lower-cased: only those of `TEXT_FIELDS`, never a key, never a status word."""
-    out: list[str] = []
-    stack = [node]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, list):
-            stack.extend(item)
-        elif isinstance(item, dict):
-            for key, value in item.items():
-                if key in TEXT_FIELDS and isinstance(value, str):
-                    out.append(value.lower())
-                else:
-                    stack.append(value)
-    return out
+    """The free-text values of a snapshot, lower-cased: those at `LABEL_PATHS`, never a key or a status word."""
+    return [v.lower() for path in LABEL_PATHS for v in _values_at(node, path)]
 
 
 def found_in(needles: list[str], values: list[str]) -> bool:
