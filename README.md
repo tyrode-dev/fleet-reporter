@@ -206,7 +206,7 @@ The signed bytes are those of `socle.ingest/v1` (the format identifier, the audi
 
 ## Checks
 
-`nix flake check` from a clean clone runs every check; no network and no machine is needed once the inputs are in the store. Under an empty environment the run needs `HOME` (a writable home for Nix's caches) and `PATH` (to find `nix`); nothing else.
+The checks run on GitHub-hosted machines on every pull request and on `main` (`.github/workflows/check.yml`): the job `flake-check` runs `nix flake check` on a fresh machine (it fails if no check ran, which would mean everything was cached) and the job `vm-test` builds the virtual-machine test with `/dev/kvm` made available. A pull request is merged only when both are green. By hand, the same two commands from a clean clone work (the virtual-machine test needs about 5 GiB of free memory, and hardware virtualisation to finish quickly). `nix flake check` needs no network and no machine once the inputs are in the store. Under an empty environment the run needs `HOME` (a writable home for Nix's caches) and `PATH` (to find `nix`); nothing else.
 
 | Check | What it shows |
 |---|---|
