@@ -17,9 +17,9 @@ from typing import Any
 
 from . import units
 from .children import ChildResult, run_child
-from .config import TernConfig, WireguardConfig
+from .config import SystemUnitsConfig, TernConfig, UserUnitsConfig, WireguardConfig
 from .format import LIMITS
-from .labels import looks_like_endpoint, over_budget, safe_label, version_word, window_word
+from .labels import looks_like_address, looks_like_endpoint, over_budget, safe_label, version_word, window_word
 
 CHILD_TIMEOUT_S = 5
 MAX_CHILD_BYTES = 1024 * 1024
@@ -27,11 +27,12 @@ MAX_CHILD_BYTES = 1024 * 1024
 # A key is 44 base64 characters or `(none)`. Only the shape is tested; the values are never kept.
 _KEY = r"[A-Za-z0-9+/]{43}=|\(none\)"
 HEADER_SHAPE = tuple(re.compile(p) for p in (_KEY, _KEY, r"[0-9]{1,5}", r"off|0x[0-9a-fA-F]{1,8}"))
-CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]{1,48})")
+#: The name is captured whole: the label filter examines all of it, and only then is it cut to the schema's length.
+CLAIMED_RE = re.compile(r"tern@(?P<name>[A-Za-z0-9._-]+)")
 
 
 class Unavailable(Exception):
-    """The daemon or interface did not answer. `reason` is `unavailable` or `timeout`."""
+    """The daemon or interface did not answer. `reason` is `unavailable`, `timeout` or `exit-failure`."""
 
     def __init__(self, reason: str = "unavailable") -> None:
         super().__init__(reason)
@@ -120,9 +121,10 @@ def _client(client: Any, cfg: TernConfig) -> dict[str, Any] | None:
         principal = hop.get("principal")
         claimed = CLAIMED_RE.search(principal) if isinstance(principal, str) else None
         if claimed:
-            # A principal that is itself a host and a port (`user@host:443`) is not a device label: the whole
-            # label is reduced, not just the part before the port (which would send the host).
-            reduced = over_budget(principal) or looks_like_endpoint(principal)
+            # A principal that is itself a host and a port (`user@host:443`), or that carries an address anywhere (the
+            # name group stops at the first `:`, so an IPv6 tail would leave its first group), is not a device label:
+            # the whole label is reduced, not just the part before the port or the colon.
+            reduced = over_budget(principal) or looks_like_endpoint(principal) or looks_like_address(principal)
             name = "_" if reduced else safe_label(claimed["name"])
             peer = {"name": name, "source": "claimed"}
     return {
@@ -157,14 +159,32 @@ async def tern(cfg: TernConfig) -> dict[str, Any]:
             host["sessions"] = listed[: LIMITS["sessions"]]
     except (ValueError, KeyError, TypeError):
         raise Unavailable from None
-    if cfg.user_units:
-        try:
-            props = await units.show(cfg.systemctl, list(cfg.user_units), user=True)
-            host["units"] = [units.entry(n, props[n], "user") for n in cfg.user_units]
-        except units.ShowError:
-            # The host's own answer stands; its user units are listed with every state unknown, not left out.
-            host["units"] = [units.unknown_entry(n, "user") for n in cfg.user_units]
     return host
+
+
+async def system_units(cfg: SystemUnitsConfig) -> dict[str, Any]:
+    """The declared system units' states, and the recorded `Result` of each collector unit.
+
+    The sender does not talk to the service manager: this unit does, and hands over what it read. A manager that
+    does not answer is the whole section's failure (`timeout`, `exit-failure` or `unavailable`), as the format has it.
+    """
+    try:
+        props = await units.show(cfg.systemctl, [*cfg.collectors, *cfg.system_units], user=False)
+    except units.ShowError as exc:
+        raise Unavailable(exc.reason) from None
+    return {
+        "units": [units.entry(n, props[n], "system") for n in cfg.system_units],
+        "results": {n: units.state_word("result", props[n].get("Result")) for n in cfg.collectors},
+    }
+
+
+async def user_units(cfg: UserUnitsConfig) -> dict[str, Any]:
+    """The declared user units' states. Unreadable: listed with every state unknown, never left out."""
+    try:
+        props = await units.show(cfg.systemctl, list(cfg.user_units), user=True)
+        return {"units": [units.entry(n, props[n], "user") for n in cfg.user_units]}
+    except units.ShowError:
+        return {"units": [units.unknown_entry(n, "user") for n in cfg.user_units]}
 
 
 def _version(result: ChildResult) -> str:
@@ -197,3 +217,11 @@ def run_wireguard(config_path: str) -> int:
 
 def run_tern(config_path: str) -> int:
     return _emit(lambda: tern(TernConfig.load(config_path)))
+
+
+def run_user_units(config_path: str) -> int:
+    return _emit(lambda: user_units(UserUnitsConfig.load(config_path)))
+
+
+def run_system_units(config_path: str) -> int:
+    return _emit(lambda: system_units(SystemUnitsConfig.load(config_path)))

@@ -8,6 +8,7 @@ from the closed lists); the sender exits non-zero only when it could not deliver
 from __future__ import annotations
 
 import base64
+import contextlib
 import ipaddress
 import json
 import os
@@ -19,15 +20,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import format as fmt
-from . import units
+from . import rehearsal, units
 from .children import run_child
 from .config import SenderConfig
 from .events import TerminalEvents
 from .fragments import STALE_AFTER_S, FragmentError, read_fragment
-from .signing import SignError, sign, signed_bytes
+from .signing import SignError, generate_key, sign, signed_bytes, verify
 
 SEND_TIMEOUT_S = 10
-COLLECTOR_REASONS = ("unavailable", "timeout")
+#: The file of the rehearsal's snapshot in the unit's private runtime directory.
+SNAPSHOT_FILE = "snapshot.json"
+COLLECTOR_REASONS = ("unavailable", "timeout", "exit-failure")
 #: systemd's recorded `Result` of a collector unit -> the `collect` reason.
 RESULT_REASON = {"timeout": "timeout"}
 
@@ -47,6 +50,15 @@ def wireguard_unit() -> str:
 
 def tern_unit(host_id: str) -> str:
     return f"fleet-status-tern-{host_id}.service"
+
+
+def user_units_unit() -> str:
+    return "fleet-status-user-units.service"
+
+
+def collector_units(cfg: SenderConfig) -> list[str]:
+    """The collector units whose result the system-units fragment records."""
+    return [wireguard_unit(), *(tern_unit(h) for h in cfg.tern_hosts), *([user_units_unit()] if cfg.user_units else [])]
 
 
 def _failure(stage: str, reason: str) -> Section:
@@ -90,6 +102,18 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
     if fmt.check_fragment_data(kind, data):
         raise FragmentError("handoff", "invalid")
     allowed = cfg.inventory_names | {"unknown"}
+    if kind == "system-units":
+        # Exactly the declared units in the declared order, and a result for exactly the collector units.
+        if [u["id"] for u in data["units"]] != [units.unit_id(n) for n in cfg.system_units]:
+            raise FragmentError("handoff", "invalid")
+        if set(data["results"]) != set(collector_units(cfg)):
+            raise FragmentError("handoff", "invalid")
+        return
+    if kind == "user-units":
+        # Exactly the declared units, in the declared order (a failure is `unknown` rows, never an omission).
+        if [u["id"] for u in data["units"]] != [units.unit_id(n) for n in cfg.user_units]:
+            raise FragmentError("handoff", "invalid")
+        return
     if kind == "wireguard":
         declared_interfaces = set(cfg.wireguard_interfaces)
         names = [i["name"] for i in data["interfaces"]]
@@ -103,15 +127,6 @@ def _check_fragment(kind: str, cfg: SenderConfig, data: Any, host_id: str | None
                 raise FragmentError("handoff", "unknown-peer-name")
         return
     if cfg.session_names == "counts-only" and "sessions" in data:
-        raise FragmentError("handoff", "invalid")
-    if "units" in data:
-        # Only the declared carrier may report user units, and exactly the declared ones.
-        declared = [units.unit_id(n) for n in cfg.user_units]
-        if host_id != cfg.user_unit_carrier or [u["id"] for u in data["units"]] != declared:
-            raise FragmentError("handoff", "invalid")
-    elif cfg.user_units and host_id == cfg.user_unit_carrier:
-        # A carrier that answered must carry the units it is declared to read (its failure is `unknown` rows, sent
-        # as such by the collector, never an omission).
         raise FragmentError("handoff", "invalid")
     if any(_address_shaped(label) or _endpoint_shaped(label) for label in _labels(data)):
         raise FragmentError("handoff", "invalid")
@@ -192,29 +207,30 @@ def _timestamp(now: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 
 
-async def assemble(
-    cfg: SenderConfig, now: float, mono: float | None = None
-) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
+async def assemble(cfg: SenderConfig, now: float) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
     """The snapshot and the failures of this tick as `(stage, reason, section)`."""
-    collectors = [wireguard_unit(), *(tern_unit(h) for h in cfg.tern_hosts)]
-    system_units = list(cfg.system_units)
-    show_failure: str | None = None
-    props: dict[str, dict[str, str]] = {}
-    try:
-        props = await units.show(cfg.systemctl, [*collectors, *system_units], user=False)
-    except units.ShowError as exc:
-        show_failure = exc.reason
-
     try:
         directory_fd: int | None = os.open(cfg.fragment_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         directory_fd = None
     try:
-        wg = load_section("wireguard", cfg, directory_fd, "wireguard.json", props.get(wireguard_unit()), now)
+        # The sender does not talk to the service manager: the states and the recorded results come in a fragment.
+        states = load_section("system-units", cfg, directory_fd, "system-units.json", None, now)
+        results = states.data["results"] if states.data else {}
+
+        def recorded(unit: str) -> dict[str, str] | None:
+            return {"Result": results[unit]} if unit in results else None
+
+        wg = load_section("wireguard", cfg, directory_fd, "wireguard.json", recorded(wireguard_unit()), now)
         hosts = {
-            h: load_section("tern", cfg, directory_fd, f"tern-{h}.json", props.get(tern_unit(h)), now, h)
+            h: load_section("tern", cfg, directory_fd, f"tern-{h}.json", recorded(tern_unit(h)), now, h)
             for h in cfg.tern_hosts
         }
+        user = (
+            load_section("user-units", cfg, directory_fd, "user-units.json", recorded(user_units_unit()), now)
+            if cfg.user_units
+            else None
+        )
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
@@ -229,28 +245,31 @@ async def assemble(
     if wg.failure:
         failures.append((*wg.failure, "wireguard"))
 
-    if show_failure is None:
-        entries = [units.entry(n, props[n], "system", mono) for n in system_units]
-        services_status = "ok"
-        if cfg.user_units:
-            # The declared user units are always listed: read by the carrier, or `unknown` when it could not.
-            carrier = hosts.get(cfg.user_unit_carrier or "")
-            if carrier is not None and carrier.data and "units" in carrier.data:
-                entries += carrier.data["units"]
-                if carrier.status == "stale":
+    if states.data is not None:
+        entries = list(states.data["units"])
+        services_status = "stale" if states.status == "stale" else "ok"
+        if user is not None:
+            # The declared user units are always listed: read by their own unit, or `unknown` when it could not.
+            if user.data is not None:
+                entries += user.data["units"]
+                if user.status == "stale":
                     services_status = "stale"
             else:
                 entries += [units.unknown_entry(n, "user") for n in cfg.user_units]
+            if user.failure:
+                # A terminal event only: the snapshot carries the `unknown` states, and no error entry (the schema
+                # has no section for this unit).
+                failures.append((*user.failure, "user-units"))
         doc["services"] = {"status": services_status, "units": entries}
     else:
         doc["services"] = {"status": "error", "units": []}
-        failures.append(("collect", show_failure, "services"))
+        failures.append((*(states.failure or ("collect", "unavailable")), "services"))
 
     tern_hosts: list[dict[str, Any]] = []
     for host_id in cfg.tern_hosts:
         section = hosts[host_id]
         if section.data:
-            tern_hosts.append({"id": host_id, **{k: v for k, v in section.data.items() if k != "units"}})
+            tern_hosts.append({"id": host_id, **section.data})
         if section.failure:
             failures.append((*section.failure, f"tern.{host_id}"))
     statuses = {s.status for s in hosts.values()}
@@ -258,7 +277,11 @@ async def assemble(
         "status": "error" if "error" in statuses else "stale" if "stale" in statuses else "ok",
         "hosts": tern_hosts,
     }
-    doc["errors"] = [{"section": section, "stage": stage, "reason": reason} for stage, reason, section in failures]
+    doc["errors"] = [
+        {"section": section, "stage": stage, "reason": reason}
+        for stage, reason, section in failures
+        if section != "user-units"
+    ]
     return doc, failures
 
 
@@ -318,25 +341,102 @@ async def post(cfg: SenderConfig, body: bytes, timestamp: int, signature: bytes)
     return classify_send(result.outcome, result.returncode, result.stdout)
 
 
+REHEARSAL_AUDIENCE = "https://rehearsal.example.test/fleet-status"
+REHEARSAL_KEY_ID = "rehearsal"
+
+
+async def rehearse(cfg: SenderConfig, write: Callable[[str], None], now: Callable[[], float]) -> int:
+    """One rehearsal tick: build, validate, sign, verify; keep the snapshot in the runtime directory; send nothing.
+
+    Writes exactly one line, of fixed codes and counts (`rehearsal.sender_line`). Returns 0 when the snapshot is
+    valid and its own signature verifies (a section in error does not change that: the verdict of the whole
+    rehearsal is read from the line), 1 otherwise.
+    """
+    runtime = cfg.runtime_directory
+    if runtime is None:
+        raise ValueError("rehearsal without a runtime directory")
+    moment = now()
+    doc, _ = await assemble(cfg, moment)
+    body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    problems = fmt.check_document(doc)
+    if len(body) > fmt.MAX_BODY_BYTES:
+        write(rehearsal.sender_line(verdict="fail", schema="oversize", signature="not-made", size=len(body), doc=None))
+        return 1
+    if problems:
+        code = problems[0].code if problems[0].code in fmt.CODES else "bad-value"
+        write(
+            rehearsal.sender_line(
+                verdict="fail", schema="invalid", code=code, signature="not-made", size=len(body), doc=None
+            )
+        )
+        return 1
+
+    key = os.path.join(runtime, "rehearsal-key.pem")
+    audience = cfg.endpoint or REHEARSAL_AUDIENCE
+    signature_state = "failed"
+    try:
+        await generate_key(cfg.openssl, key)
+        message = signed_bytes(audience, REHEARSAL_KEY_ID, int(moment), body)
+        signature = await sign(cfg.openssl, key, message, directory=runtime)
+        signature_state = (
+            "verified" if await verify(cfg.openssl, key, message, signature, directory=runtime) else "unverified"
+        )
+    except SignError:
+        signature_state = "failed"
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(key)
+    if signature_state == "verified":
+        _keep_snapshot(runtime, body)
+    write(
+        rehearsal.sender_line(
+            verdict="pass" if signature_state == "verified" else "fail",
+            schema="valid",
+            signature=signature_state,
+            size=len(body),
+            doc=doc,
+        )
+    )
+    return 0 if signature_state == "verified" else 1
+
+
+def _keep_snapshot(runtime: str, body: bytes) -> None:
+    """The snapshot, mode 0600, replaced at every run (written beside and renamed over, never half-written)."""
+    fd, path = tempfile.mkstemp(prefix="snapshot-", dir=runtime)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(body)
+        os.replace(path, os.path.join(runtime, SNAPSHOT_FILE))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
 async def run_once(
     cfg: SenderConfig,
     write: Callable[[str], None],
     *,
     now: Callable[[], float] = time.time,
-    mono: float | None = None,
 ) -> int:
     """One tick. Returns the exit status: 0 when a snapshot was accepted, 1 otherwise."""
+    if cfg.rehearsal:
+        try:
+            return await rehearse(cfg, write, now)
+        except Exception:  # a defect of the sender itself: one line, nothing of the exception
+            write(rehearsal.sender_line(verdict="fail", schema="not-built", signature="not-made", size=0, doc=None))
+            return 1
     events = TerminalEvents(write)
     try:
-        return await _tick(cfg, events, now, mono)
+        return await _tick(cfg, events, now)
     except Exception:  # a defect of the sender itself: one classified event, nothing of the exception
         events.emit("handoff", "invalid", "sender")
         return 1
 
 
-async def _tick(cfg: SenderConfig, events: TerminalEvents, now: Callable[[], float], mono: float | None) -> int:
+async def _tick(cfg: SenderConfig, events: TerminalEvents, now: Callable[[], float]) -> int:
     moment = now()
-    doc, failures = await assemble(cfg, moment, mono)
+    doc, failures = await assemble(cfg, moment)
     for stage, reason, section in failures:
         events.emit(stage, reason, section)
 

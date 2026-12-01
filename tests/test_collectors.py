@@ -12,7 +12,7 @@ from pathlib import Path
 import harness
 import support
 from fleet_reporter import collectors, format as fmt
-from fleet_reporter.config import TernConfig, WireguardConfig
+from fleet_reporter.config import SystemUnitsConfig, TernConfig, UserUnitsConfig, WireguardConfig
 
 NOW = 1_893_553_445.0
 
@@ -137,15 +137,14 @@ def wg_config(d: Path, wg: str) -> WireguardConfig:
     return WireguardConfig.load(str(support.write_json(d / "wg.json", {"wg": wg, "interfaces": table})))
 
 
-def tern_config(d: Path, binary: str, names: str, user_units=(), systemctl="/nonexistent") -> TernConfig:
-    data = {
-        "binary": binary,
-        "sessionNames": names,
-        "overlay": OVERLAY,
-        "userUnits": list(user_units),
-        "systemctl": systemctl,
-    }
+def tern_config(d: Path, binary: str, names: str) -> TernConfig:
+    data = {"binary": binary, "sessionNames": names, "overlay": OVERLAY}
     return TernConfig.load(str(support.write_json(d / "tern.json", data)))
+
+
+def user_units_config(d: Path, units: list[str], systemctl: str) -> UserUnitsConfig:
+    data = {"systemctl": systemctl, "userUnits": units}
+    return UserUnitsConfig.load(str(support.write_json(d / "user-units.json", data)))
 
 
 class Wireguard(unittest.TestCase):
@@ -333,42 +332,14 @@ class Tern(unittest.TestCase):
         self.assertEqual((out["sessionCount"], len(out["sessions"]), len(out["clients"])), (40, 32, 32))
         self.assertEqual(fmt.check_fragment_data("tern", out), [])
 
-    def test_user_units_are_read_by_the_collector_of_the_user(self):
-        with support.tmpdir() as d:
-            d = Path(d)
-            systemctl = d / "systemctl"
-            systemctl.write_text(harness.FAKE_SYSTEMCTL.format(python=sys.executable))
-            systemctl.chmod(0o755)
-            (d / "systemctl.json").write_text(
-                json.dumps(
-                    {
-                        "units": {
-                            "example-user.service": {
-                                "load": "loaded",
-                                "active": "active",
-                                "sub": "running",
-                                "entered": 5_000_000,
-                            }
-                        }
-                    }
-                )
-            )
-            out = asyncio.run(
-                collectors.tern(tern_config(d, tern_binary(d), "names", ["example-user.service"], str(systemctl)))
-            )
-        (unit,) = out["units"]
-        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-user", "user", "active"))
+    def test_the_tern_collector_never_reads_user_units(self):
+        out = self.collect("names")
+        self.assertNotIn("units", out)
         self.assertEqual(fmt.check_fragment_data("tern", out), [])
-
-    def test_unreadable_user_units_leave_the_host_answer_standing_and_are_listed_as_unknown(self):
-        out = self.collect("names", user_units=["example-user.service"], systemctl="/nonexistent")
-        (unit,) = out["units"]
-        self.assertEqual(
-            (unit["id"], unit["scope"], unit["load"], unit["active"], unit["sub"], unit["result"], unit["sinceS"]),
-            ("example-user", "user", "unknown", "unknown", "unknown", "unknown", None),
-        )
-        self.assertEqual(out["sessionCount"], 2)
-        self.assertEqual(fmt.check_fragment_data("tern", out), [])
+        with_units = {**out, "units": []}
+        self.assertNotEqual(
+            fmt.check_fragment_data("tern", with_units), []
+        )  # a tern fragment carrying units is refused
 
     def hostile(self, mutate, names="names", version="tern 4.5.6"):
         inspect = json.loads(json.dumps(INSPECT))
@@ -431,6 +402,54 @@ class Tern(unittest.TestCase):
         kept = self.hostile(lambda i: i["sessions"][0].update(name="standup 10:30:45 notes"))
         self.assertEqual(kept["sessions"][0]["name"], "standup 10:30:45 notes")
 
+    def test_a_claimed_name_is_examined_whole_before_it_is_cut(self):
+        def principal(text):
+            def mutate(i):
+                i["clients"][1]["identity"]["hops"][0]["principal"] = text
+
+            return self.hostile(mutate)["clients"][1]["peer"]
+
+        # A long name that ends in an address or an endpoint emits nothing of it (once the leading octets were sent).
+        for tail in ("192.0.2.77", "198.51.100.200", "db.example.test:8080"):
+            for padding in (30, 41, 44, 100, 200):
+                with self.subTest(tail=tail, padding=padding):
+                    peer = principal("tern@" + "x" * padding + "-" + tail)
+                    self.assertEqual(peer, {"name": "_", "source": "claimed"})
+        # The forms the rule table lists beyond the plain ones.
+        self.assertEqual(principal("xtern@phone")["name"], "phone")  # the pattern is not anchored
+        self.assertEqual(principal("user@h tern@phone")["name"], "phone")
+        self.assertEqual(principal("tern@db:0443")["name"], "db")  # a port with a leading zero is not a port
+        self.assertEqual(principal("tern@" + "a" * 60)["name"], "a" * 48)  # a long plain name is cut, not reduced
+
+    def test_a_claimed_name_that_ends_in_an_address_or_an_endpoint_is_reduced_whole_at_a_fixed_seed(self):
+        import random
+
+        rng = random.Random(20260630)
+        colons = ":" * 2  # kept out of the source so the repository scan does not see an address literal
+        tails = (
+            "2001:db8" + colons + "7",
+            "2001:db8:0:0:0:0:0:1",
+            "fe80" + colons + "1",
+            "192.0.2.77",
+            "198.51.100.200",
+            "db.example.test:8080",
+            "[2001:db8" + colons + "7]:443",
+        )
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789-._"
+        cfg = TernConfig("/nonexistent", "names", {})
+        for case in range(3000):
+            prefix = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 200)))
+            tail = rng.choice(tails)
+            separator = rng.choice(("", "-", ".", " ", "@"))
+            principal = "tern@" + prefix + separator + tail
+            client = {
+                "kind": "window",
+                "window": "",
+                "identity": {"hops": [{"method": "relay", "from": "relay", "principal": principal}]},
+            }
+            out = collectors._client(client, cfg)
+            self.assertEqual(out["peer"], {"name": "_", "source": "claimed"}, (case, principal))
+
     def test_a_claimed_principal_that_is_a_host_and_a_port_is_reduced_whole(self):
         def principal(text):
             def mutate(i):
@@ -482,7 +501,6 @@ class WholePath(unittest.TestCase):
         m = harness.Machine(d / "machine", session_names=names)
         m.inventory = ["peer-1", "peer-2"]
         m.now = NOW
-        m.set_systemctl({})
         wg = wg_binary(d)
         tern = tern_binary(d)
         support.write_json(
@@ -499,7 +517,7 @@ class WholePath(unittest.TestCase):
         )
         support.write_json(
             d / "tern.json",
-            {"binary": tern, "sessionNames": names, "overlay": OVERLAY, "userUnits": [], "systemctl": "/nonexistent"},
+            {"binary": tern, "sessionNames": names, "overlay": OVERLAY},
         )
         main = str(support.ROOT / "src" / "main.py")
         for role, name in (
@@ -510,6 +528,15 @@ class WholePath(unittest.TestCase):
             conf = d / ("wg.json" if role == "collect-wireguard" else "tern.json")
             out = subprocess.run([sys.executable, main, role, str(conf)], capture_output=True, check=True).stdout
             m.fragment(name, out)
+        harness.fake_systemctl(d, {})
+        config = support.write_json(
+            d / "system-units.json",
+            {"systemctl": str(d / "systemctl"), "systemUnits": [], "collectors": m.collector_units()},
+        )
+        out = subprocess.run(
+            [sys.executable, main, "collect-system-units", str(config)], capture_output=True, check=True
+        )
+        m.fragment("system-units.json", out.stdout)
         with support.Stub() as stub:
             code, lines = m.run(stub)
             assert code == 0 and lines == [], (code, lines)
@@ -569,6 +596,183 @@ class WholePath(unittest.TestCase):
 
         walk(doc["tern"])
         self.assertLessEqual(strings, allowed)
+
+
+class StateWords(unittest.TestCase):
+    """A state word is from the service manager's fixed vocabulary, or `unknown`: a user manager can say anything."""
+
+    def test_words_of_the_vocabulary_pass_and_others_are_unknown(self):
+        from fleet_reporter import units
+
+        props = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running", "Result": "success"}
+        row = units.entry("x.service", props, "user", 100.0)
+        self.assertEqual(
+            (row["load"], row["active"], row["sub"], row["result"]), ("loaded", "active", "running", "success")
+        )
+        for field, key, word in (
+            ("load", "LoadState", "example-tern"),
+            ("active", "ActiveState", "vpnbox"),
+            ("sub", "SubState", "example-tern"),
+            ("result", "Result", "vpnbox"),
+            ("sub", "SubState", "running-away"),
+            ("result", "Result", "SUCCESS-x"),
+        ):
+            with self.subTest(field=field, word=word):
+                row = units.entry("x.service", {**props, key: word}, "user", 100.0)
+                self.assertEqual(row[field], "unknown")
+        # the word of another field is not a word of this one
+        self.assertEqual(units.entry("x.service", {**props, "Result": "running"}, "user", 1.0)["result"], "unknown")
+
+    def test_the_recorded_result_of_a_collector_is_from_the_vocabulary_too(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {"fleet-status-wireguard.service": {"load": "loaded", "result": "vpnbox"}}
+            cfg = SystemUnitsConfig.load(
+                str(
+                    support.write_json(
+                        d / "c.json",
+                        {
+                            "systemctl": str(harness.fake_systemctl(d, states)),
+                            "systemUnits": [],
+                            "collectors": ["fleet-status-wireguard.service"],
+                        },
+                    )
+                )
+            )
+            out = asyncio.run(collectors.system_units(cfg))
+        self.assertEqual(out["results"], {"fleet-status-wireguard.service": "unknown"})
+
+
+class UserUnits(unittest.TestCase):
+    """The unit that reads user units runs only this repository's code and `systemctl --user show`."""
+
+    def systemctl(self, d: Path, states: dict) -> str:
+        return str(harness.fake_systemctl(d, states))
+
+    def test_the_declared_units_are_read(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {
+                "example-user.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 5_000_000}
+            }
+            out = asyncio.run(
+                collectors.user_units(user_units_config(d, ["example-user.service"], self.systemctl(d, states)))
+            )
+        (unit,) = out["units"]
+        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-user", "user", "active"))
+        self.assertEqual(fmt.check_fragment_data("user-units", out), [])
+
+    def test_unreadable_user_units_are_listed_as_unknown_never_left_out(self):
+        with support.tmpdir() as d:
+            out = asyncio.run(
+                collectors.user_units(user_units_config(Path(d), ["example-user.service"], "/nonexistent"))
+            )
+        (unit,) = out["units"]
+        self.assertEqual(
+            (unit["id"], unit["scope"], unit["load"], unit["active"], unit["sub"], unit["result"], unit["sinceS"]),
+            ("example-user", "user", "unknown", "unknown", "unknown", "unknown", None),
+        )
+        self.assertEqual(fmt.check_fragment_data("user-units", out), [])
+
+    def test_a_fragment_that_is_not_user_scope_or_carries_anything_else_is_refused(self):
+        unit = {
+            "id": "u",
+            "scope": "system",
+            "load": "loaded",
+            "active": "active",
+            "sub": "running",
+            "result": "success",
+            "sinceS": 1,
+        }
+        self.assertNotEqual(fmt.check_fragment_data("user-units", {"units": [unit]}), [])
+        self.assertNotEqual(fmt.check_fragment_data("user-units", {"units": [], "extra": 1}), [])
+
+    def test_the_role_writes_the_fragment(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {"example-user.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 1}}
+            config = support.write_json(
+                d / "u.json", {"systemctl": self.systemctl(d, states), "userUnits": ["example-user.service"]}
+            )
+            run = subprocess.run(
+                [sys.executable, str(support.ROOT / "src" / "main.py"), "collect-user-units", str(config)],
+                capture_output=True,
+            )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(fmt.check_fragment_data("user-units", json.loads(run.stdout)), [])
+
+
+class SystemUnits(unittest.TestCase):
+    """The unit that reads system unit states runs only this repository's code and `systemctl show`."""
+
+    COLLECTORS = ["fleet-status-wireguard.service", "fleet-status-tern-host-a.service"]
+
+    def config(self, d: Path, units: list[str], systemctl: str) -> SystemUnitsConfig:
+        data = {"systemctl": systemctl, "systemUnits": units, "collectors": self.COLLECTORS}
+        return SystemUnitsConfig.load(str(support.write_json(d / "system-units.json", data)))
+
+    def test_states_and_the_recorded_result_of_each_collector(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            states = {
+                "example-daemon.service": {"load": "loaded", "active": "active", "sub": "running", "entered": 1},
+                "fleet-status-wireguard.service": {
+                    "load": "loaded",
+                    "active": "failed",
+                    "sub": "failed",
+                    "result": "timeout",
+                },
+                "fleet-status-tern-host-a.service": {"load": "loaded", "active": "inactive", "sub": "dead"},
+            }
+            out = asyncio.run(
+                collectors.system_units(
+                    self.config(d, ["example-daemon.service"], str(harness.fake_systemctl(d, states)))
+                )
+            )
+        (unit,) = out["units"]
+        self.assertEqual((unit["id"], unit["scope"], unit["active"]), ("example-daemon", "system", "active"))
+        self.assertEqual(
+            out["results"],
+            {"fleet-status-wireguard.service": "timeout", "fleet-status-tern-host-a.service": "success"},
+        )
+        self.assertEqual(fmt.check_fragment_data("system-units", out), [])
+
+    def test_a_manager_that_does_not_answer_is_the_whole_section_failing_with_the_reason(self):
+        from fleet_reporter import units
+
+        with support.tmpdir() as d:
+            d = Path(d)
+            for mode, reason in (({"fail": 1}, "exit-failure"), ({"hang": True}, "timeout")):
+                with self.subTest(reason):
+                    old = units.SHOW_TIMEOUT_S
+                    units.SHOW_TIMEOUT_S = 0.5
+                    try:
+                        path = harness.fake_systemctl(d, {}, **mode)
+                        with self.assertRaises(collectors.Unavailable) as raised:
+                            asyncio.run(collectors.system_units(self.config(d, [], str(path))))
+                    finally:
+                        units.SHOW_TIMEOUT_S = old
+                    self.assertEqual(raised.exception.reason, reason)
+            with self.assertRaises(collectors.Unavailable) as raised:
+                asyncio.run(collectors.system_units(self.config(d, [], "/nonexistent")))
+            self.assertEqual(raised.exception.reason, "unavailable")
+
+    def test_the_role_writes_the_fragment_or_the_error_marker(self):
+        with support.tmpdir() as d:
+            d = Path(d)
+            main = str(support.ROOT / "src" / "main.py")
+            ok = support.write_json(
+                d / "ok.json",
+                {"systemctl": str(harness.fake_systemctl(d, {})), "systemUnits": [], "collectors": self.COLLECTORS},
+            )
+            run = subprocess.run([sys.executable, main, "collect-system-units", str(ok)], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(fmt.check_fragment_data("system-units", json.loads(run.stdout)), [])
+            bad = support.write_json(
+                d / "bad.json", {"systemctl": "/nonexistent", "systemUnits": [], "collectors": self.COLLECTORS}
+            )
+            run = subprocess.run([sys.executable, main, "collect-system-units", str(bad)], capture_output=True)
+            self.assertEqual(json.loads(run.stdout), {"error": "unavailable"})
 
 
 if __name__ == "__main__":

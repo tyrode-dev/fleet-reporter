@@ -8,7 +8,7 @@ from collections.abc import Callable
 from .format import STAGES
 
 EVENT = "fleet.collector.terminal"
-SECTION_RE = re.compile(r"wireguard|services|tern\.[a-z0-9-]{1,32}|sender")
+SECTION_RE = re.compile(r"wireguard|services|user-units|tern\.[a-z0-9-]{1,32}|sender")
 
 
 class TerminalEvents:
